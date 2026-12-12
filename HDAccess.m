@@ -1,0 +1,4836 @@
+//
+//  HDAccess.m
+//  HD Files
+//
+//  Sandbox extension technique: hotd0g by lostfnm,
+//  https://github.com/lostfnm/hotd0g, GPL-3.0-or-later. The engine lives in
+//  HDEngine.m; everything here just asks it for a path and then uses POSIX.
+//
+//  Notes carried over from the worse_query port, still true on device:
+//  - An extension covers the folder it was issued for. A container root
+//    extension was not enough to open a file two levels down for writing, so
+//    writes always ask for the file's own folder first.
+//  - An Apple-only root (/var/containers/...) gets no token at all: the token
+//    is issued for mobile-owned paths, so those cards stay hidden.
+//
+
+#import "HDAccess.h"
+#import "HDScanJournal.h"
+#import "HDCore.h"
+#import "HDAccessSafety.h"
+#import "HDEngine.h"
+#import "HDLocalization.h"
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <dirent.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <string.h>
+#import <stdatomic.h>
+#import <sys/attr.h>
+#import <sys/clonefile.h>
+#import <sys/stat.h>
+#import <sys/mount.h>
+#import <sys/xattr.h>
+#import <sys/acl.h>
+#import <unistd.h>
+#import <xpc/xpc.h>
+
+HD_DEFINE_LOCK(hd_api_labels_lock)
+HD_DEFINE_LOCK(hd_full_scan_stop_lock)
+HD_DEFINE_LOCK(hd_label_report_lock)
+
+@implementation HDScanCancellation {
+    _Atomic BOOL _cancelled;
+}
+
+- (BOOL)isCancelled
+{
+    return atomic_load_explicit(&_cancelled, memory_order_relaxed);
+}
+
+- (void)cancel
+{
+    atomic_store_explicit(&_cancelled, YES, memory_order_relaxed);
+}
+
+@end
+
+static NSCondition *hd_scan_condition(void)
+{
+    static NSCondition *condition;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ condition = [NSCondition new]; });
+    return condition;
+}
+static BOOL gScansPaused;
+void hd_scan_set_paused(BOOL paused)
+{
+    NSCondition *condition = hd_scan_condition();
+    [condition lock];
+    gScansPaused = paused;
+    [condition broadcast];
+    [condition unlock];
+}
+BOOL hd_scan_wait(HDScanCancellation *cancellation)
+{
+    NSCondition *condition = hd_scan_condition();
+    [condition lock];
+    while (gScansPaused && !cancellation.isCancelled) [condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    [condition unlock];
+    return !cancellation.isCancelled;
+}
+
+#pragma mark - Log
+
+static NSMutableString *gLog;
+static NSLock *gLogLock;
+static NSUInteger gLogDropped;   // lines removed from the start, under gLogLock
+#ifdef HD_ACCESS_TESTING
+static const NSUInteger kHDLogMaxLength = 4096;
+#else
+static const NSUInteger kHDLogMaxLength = 1024 * 1024;
+#endif
+
+void hd_log(NSString *format, ...)
+{
+    // Callers read errno after logging (e.g. EEXIST after a rename); NSLog
+    // and the string work below can overwrite it.
+    int savedErrno = errno;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gLog = [NSMutableString new]; gLogLock = [NSLock new]; });
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[wqfiles] %@", line);
+    [gLogLock lock];
+    [gLog appendFormat:@"%@\n", line];
+    // Bounded: a long session (or a loop of handled errors) must not grow
+    // the log without end. The oldest lines go, whole lines only.
+    if (gLog.length > kHDLogMaxLength + kHDLogMaxLength / 4) {
+        NSRange cut = [gLog rangeOfString:@"\n" options:0 range:NSMakeRange(gLog.length - kHDLogMaxLength, kHDLogMaxLength)];
+        NSUInteger end = cut.location == NSNotFound ? gLog.length - kHDLogMaxLength : NSMaxRange(cut);
+        gLogDropped += [[gLog substringToIndex:end] componentsSeparatedByString:@"\n"].count - 1;
+        [gLog deleteCharactersInRange:NSMakeRange(0, end)];
+    }
+    [gLogLock unlock];
+    errno = savedErrno;
+}
+
+NSString *hd_log_text(void)
+{
+    [gLogLock lock];
+    NSString *text = [gLog copy] ?: @"";
+    NSUInteger dropped = gLogDropped;
+    [gLogLock unlock];
+    return dropped ? [NSString stringWithFormat:@"(%lu earlier lines left out)\n%@", (unsigned long)dropped, text] : text;
+}
+
+BOOL hd_write_file(NSString *path, NSData *data, NSString **errorText)
+{
+    if (errorText) *errorText = nil;
+    // A new file has no inode to resolve, so the file's own grant fails; the
+    // permission that matters is the parent folder's.
+    if (!hd_grant(path)) {
+        NSString *parent = [path stringByDeletingLastPathComponent];
+        if (!parent.length || !hd_grant(parent)) {
+            if (errorText) *errorText = HDLocalized(@"No write access to this folder");
+            hd_log(@"write: %@ refused at grant (file and parent)", path);
+            return NO;
+        }
+    }
+    errno = 0;
+    int fd = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0) {
+        int openErrno = errno;
+        if (errorText) *errorText = [NSString stringWithFormat:@"open errno=%d", openErrno];
+        hd_log(@"write: %@ open errno=%d", path, openErrno);
+        return NO;
+    }
+    const uint8_t *bytes = data.bytes;
+    NSUInteger remaining = data.length;
+    BOOL ok = YES;
+    while (remaining > 0) {
+        ssize_t written = write(fd, bytes, remaining);
+        if (written <= 0) {
+            int writeErrno = errno;
+            if (errorText) *errorText = [NSString stringWithFormat:@"write errno=%d", writeErrno];
+            hd_log(@"write: %@ write errno=%d", path, writeErrno);
+            ok = NO;
+            break;
+        }
+        bytes += written;
+        remaining -= (NSUInteger)written;
+    }
+    fsync(fd);
+    close(fd);
+    if (!ok) return NO;
+
+    // A write can succeed and still be replaced by the owner of the file (some
+    // system state files are regenerated). Read back and report a mismatch
+    // instead of letting the editor believe it saved.
+    NSData *again = [NSData dataWithContentsOfFile:path];
+    if (again.length != data.length || ![again isEqualToData:data]) {
+        if (errorText) {
+            *errorText = [NSString stringWithFormat:
+                          HDLocalized(@"The file was restored by its owner (wrote %lu, read back %lu)"),
+                          (unsigned long)data.length, (unsigned long)again.length];
+        }
+        hd_log(@"write: %@ verified NO (wrote %lu, read back %lu)", path,
+               (unsigned long)data.length, (unsigned long)again.length);
+        return NO;
+    }
+    hd_log(@"write: %@ wrote %lu bytes, verified", path, (unsigned long)data.length);
+    return ok;
+}
+
+void hd_log_line(NSString *line)
+{
+    hd_log(@"%@", line);
+}
+
+void hd_log_clear(void)
+{
+    [gLogLock lock];
+    [gLog setString:@""];
+    gLogDropped = 0;
+    [gLogLock unlock];
+}
+
+static NSString *hd_errno(int err) { return [NSString stringWithFormat:@"%s (errno %d)", strerror(err), err]; }
+
+#pragma mark - hotd0g
+
+// HD Files needs no App Group any more: the token comes from siriactionsd's
+// bookmark resolver, not from the container manager. The symbol stays because
+// the Log, the health check and the scan gate report on it.
+NSString *hd_app_group(void) { return nil; }
+
+// /var/containers/Data/System and the system group parent stay root-owned, so
+// the System Data and System Groups cards are hidden exactly as on iOS 26.
+BOOL hd_system_areas_reachable(void) { return NO; }
+
+// The container-manager symbols the scan still uses. The engine does not need
+// them; hd_mcm_list_containers does, and it answers without any grant.
+typedef void *(*cq_create_fn)(void);
+typedef void (*cq_set_u64_fn)(void *, uint64_t);
+typedef void (*cq_set_ids_fn)(void *, xpc_object_t);
+typedef void (*cq_iterate_fn)(void *, bool (^)(void *));
+typedef void (*cq_free_fn)(void *);
+typedef const char *(*co_get_path_fn)(void *);
+typedef const char *(*co_get_id_fn)(void *);
+
+static NSString *hd_norm(NSString *path);
+
+char hd_entry_type(NSString *path)
+{
+    static NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *directories;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        directories = [NSMutableDictionary new];
+        lock = [NSLock new];
+    });
+    NSString *key = hd_norm(path);
+    NSString *parent = key.stringByDeletingLastPathComponent;
+    NSString *name = key.lastPathComponent;
+    if (!parent.length || !name.length) return 0;
+
+    [lock lock];
+    NSMutableDictionary<NSString *, NSNumber *> *table = directories[parent];
+    if (table.count) {
+        NSNumber *known = table[name];
+        [lock unlock];
+        if (known) return (char)known.charValue;
+        // The table is complete, so a miss means "not a folder or plain file".
+        return 0;
+    }
+    [lock unlock];
+
+    // First look at this directory: read it once and keep every entry's type.
+    // A per-row opendir() made a folder with a thousand photos quadratic.
+    NSMutableDictionary<NSString *, NSNumber *> *built = [NSMutableDictionary dictionary];
+    DIR *dir = opendir(parent.fileSystemRepresentation);
+    if (dir) {
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir))) {
+            char kind = 0;
+            if (entry->d_type == DT_DIR) kind = 'd';
+            else if (entry->d_type == DT_REG) kind = 'f';
+            else if (entry->d_type == DT_LNK) kind = 'l';
+            if (kind) built[@(entry->d_name)] = @(kind);
+        }
+        closedir(dir);
+    }
+    [lock lock];
+    if (directories.count < 256) directories[parent] = built;
+    [lock unlock];
+    NSNumber *known = built[name];
+    return known ? (char)known.charValue : 0;
+}
+
+static NSString *hd_norm(NSString *path)
+{
+    NSString *p = path.stringByStandardizingPath;
+    if ([p hasPrefix:@"/var/"]) p = [@"/private" stringByAppendingString:p];
+    return p;
+}
+
+static void hd_release_handle(int64_t handle);
+
+// The kernel limits how many sandbox extensions a process may hold. Keep a
+// bounded working set and release the oldest; a released path is simply
+// granted again when it is next used.
+static NSMutableDictionary<NSString *, NSNumber *> *gGrants;
+static NSMutableArray<NSString *> *gGrantOrder;   // oldest first
+static NSMutableSet<NSString *> *gUnreachable;    // outside /private/var
+static NSRecursiveLock *gGrantLock;
+static const NSUInteger kMaxGrants = 192;
+static const NSUInteger kMaxUnreachable = 8192;
+
+static void hd_release_handle(int64_t handle)
+{
+    HDEngineRelease(handle);
+}
+
+static BOOL hd_grant_unchecked(NSString *path)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gGrants = [NSMutableDictionary new];
+        gGrantOrder = [NSMutableArray new];
+        gUnreachable = [NSMutableSet new];
+        gGrantLock = [NSRecursiveLock new];
+        HDEngineSetLog(^(NSString *line) { hd_log(@"%@", line); });
+    });
+    NSString *key = hd_norm(path);
+    [gGrantLock lock];
+    // The scan hands some helpers a bare container UUID; there is nothing to
+    // grant for it, and asking the engine only costs a round trip.
+    if (![key hasPrefix:@"/"]) {
+        [gGrantLock unlock];
+        return NO;
+    }
+    if ([gUnreachable containsObject:key]) {
+        [gGrantLock unlock];
+        return NO;
+    }
+    NSNumber *known = gGrants[key];
+    if (known) {
+        [gGrantOrder removeObject:key];   // most recently used goes last
+        [gGrantOrder addObject:key];
+        [gGrantLock unlock];
+        return YES;
+    }
+    while (gGrantOrder.count >= kMaxGrants) {
+        NSString *oldest = gGrantOrder.firstObject;
+        hd_release_handle(gGrants[oldest].longLongValue);
+        [gGrants removeObjectForKey:oldest];
+        [gGrantOrder removeObjectAtIndex:0];
+    }
+    NSError *error = nil;
+    HDGrant *grant = HDEngineGrant(key, &error);
+    if (!grant) {
+        // A path outside /private/var can never open; remember it so a
+        // scan over 475 containers does not ask again. Everything else is a
+        // plain failure and is retried the next time it is used.
+        if ([error.domain isEqualToString:@"HDEngine"] && error.code == 22) {
+            if (gUnreachable.count < kMaxUnreachable) [gUnreachable addObject:key];
+            static BOOL loggedTree;
+            if (!loggedTree) {
+                loggedTree = YES;
+                hd_log(@"grant: only /private/var/mobile is reachable; further out-of-tree refusals are not logged");
+            }
+        } else {
+            hd_log(@"grant: %@ refused (%@)", key, error.localizedDescription ?: @"no reason given");
+        }
+        [gGrantLock unlock];
+        return NO;
+    }
+    // A token that covers a different object is worse than no token: it is
+    // cached, the path stays closed, and the failure surfaces much later.
+    // The traversal arithmetic can land on a sibling path (the provider walks
+    // from the carrier's directory), so compare what the token covers with
+    // what was asked for.
+    NSString *covered = hd_norm(grant.resolvedPath.length ? grant.resolvedPath : @"");
+    if (covered.length && ![covered isEqualToString:key]) {
+        hd_log(@"grant: %@ refused: the token covers %@", key, covered);
+        hd_release_handle(grant.handle);
+        [gGrantLock unlock];
+        return NO;
+    }
+    hd_log(@"grant: %@ -> %@ route, %@ token, %lu B",
+           key, grant.route == HDGrantRouteTraversal ? @"traversal" : @"inode",
+           grant.tokenClass ?: @"unknown", (unsigned long)grant.tokenBytes);
+    gGrants[key] = @(grant.handle);
+    [gGrantOrder addObject:key];
+    [gGrantLock unlock];
+    return YES;
+}
+
+// Callers ask for a grant after a denied call and then still branch on that
+// call's errno (ENOENT = "nothing there"). The grant's own probes must not
+// replace it.
+BOOL hd_engine_available(void)
+{
+    return HDEngineIsConnected() || HDEngineConnect(NULL);
+}
+
+BOOL hd_engine_connected(void)
+{
+    return HDEngineIsConnected();
+}
+
+void hd_grant_cache_purge(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!gGrants) {
+            gGrants = [NSMutableDictionary new];
+            gGrantOrder = [NSMutableArray new];
+            gUnreachable = [NSMutableSet new];
+            gGrantLock = [NSRecursiveLock new];
+        }
+    });
+    [gGrantLock lock];
+    for (NSString *key in gGrantOrder) hd_release_handle(gGrants[key].longLongValue);
+    [gGrants removeAllObjects];
+    [gGrantOrder removeAllObjects];
+    [gUnreachable removeAllObjects];
+    NSUInteger count = gGrants.count;
+    [gGrantLock unlock];
+    hd_log(@"grants: cache purged (%lu entries)", (unsigned long)count);
+}
+
+BOOL hd_grant(NSString *path)
+{
+    int saved = errno;
+    BOOL granted = hd_grant_unchecked(path);
+    errno = saved;
+    return granted;
+}
+
+// There is no access cache to repair: a grant is one consumed token and
+// nothing on disk, so the closest equivalent is dropping the daemon
+// connection and letting the next grant reconnect.
+BOOL hd_reset_access_cache(NSString **errorText)
+{
+    HDEngineReset();
+    if (errorText) *errorText = nil;
+    return YES;
+}
+
+// No App Group any more; kept for the two call sites that build the "own
+// files" prefix list.
+static NSString *hd_group_root(NSString *group)
+{
+    (void)group;
+    return nil;
+}
+
+static BOOL hd_is_denied(int err) { return err == EPERM || err == EACCES; }
+
+#pragma mark - Backups
+
+#ifdef HD_ACCESS_TESTING
+static NSString *hd_test_backup_root;
+static NSString *hd_test_app_backup_root;
+static int64_t hd_test_volume_limit = -1;
+static void (^hd_test_mutation_hook)(NSString *stage, NSString *path);
+static void (^hd_test_tree_hook)(NSString *stage, NSString *path);
+static void (^hd_test_stream_hook)(NSString *stage, NSString *path);
+static NSDictionary<NSString *, NSArray<NSString *> *> *(^hd_test_shared_scan_runner)(BOOL inodeOnly);
+#define HD_TREE_HOOK(stage, path) do { if (hd_test_tree_hook) hd_test_tree_hook(stage, path); } while (0)
+#define HD_MUTATION_HOOK(stage, path) do { if (hd_test_mutation_hook) hd_test_mutation_hook(stage, path); } while (0)
+#define HD_STREAM_HOOK(stage, path) do { if (hd_test_stream_hook) hd_test_stream_hook(stage, path); } while (0)
+#else
+#define HD_MUTATION_HOOK(stage, path) do {} while (0)
+#define HD_TREE_HOOK(stage, path) do {} while (0)
+#define HD_STREAM_HOOK(stage, path) do {} while (0)
+#endif
+
+NSString *hd_backup_root(void)
+{
+#ifdef HD_ACCESS_TESTING
+    if (hd_test_backup_root) return hd_test_backup_root;
+#endif
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"Backups"];
+}
+
+NSString *hd_app_backup_root(void)
+{
+#ifdef HD_ACCESS_TESTING
+    if (hd_test_app_backup_root) return hd_test_app_backup_root;
+#endif
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"AppBackups"];
+}
+
+BOOL hd_is_backup_storage_path(NSString *path)
+{
+    NSString *original = HDCanonicalVarPath(path);
+    NSMutableArray<NSString *> *roots = [NSMutableArray new];
+    NSString *fileRoot = HDCanonicalVarPath(hd_backup_root());
+    NSString *appRoot = HDCanonicalVarPath(hd_app_backup_root());
+    if (fileRoot.length) [roots addObject:fileRoot];
+    if (appRoot.length) [roots addObject:appRoot];
+    for (NSString *root in roots) {
+        if ([original isEqualToString:root] || [original hasPrefix:[root stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
+// A folder that holds backup storage (HD Files' own Documents, its
+// container): renaming or moving it would take Backups and Recently Deleted
+// out of the app's reach and out of their protection.
+static BOOL hd_holds_backup_storage(NSString *path)
+{
+    NSString *prefix = [HDCanonicalVarPath(path) stringByAppendingString:@"/"];
+    for (NSString *root in @[HDCanonicalVarPath(hd_backup_root()) ?: @"", HDCanonicalVarPath(hd_app_backup_root()) ?: @""])
+        if (root.length && [root hasPrefix:prefix]) return YES;
+    return NO;
+}
+
+static int hd_open(NSString *path, int flags, mode_t mode);
+static int hd_open_directory_flags(NSString *path, int flags);
+
+// Copies everything from fd `in` to fd `out` in chunks; fsyncs `out`.
+static BOOL hd_stream(int in, int out, NSString **errorText)
+{
+    static const size_t kChunk = 1 << 20;
+    uint8_t *buf = malloc(kChunk);
+    if (!buf) { if (errorText) *errorText = HDLocalized(@"Out of memory"); return NO; }
+    BOOL ok = YES;
+    for (;;) {
+        ssize_t n = read(in, buf, kChunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { ok = NO; if (errorText) *errorText = hd_errno(errno); break; }
+        if (n == 0) break;
+        for (ssize_t done = 0; done < n; ) {
+            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = NO; if (errorText) *errorText = hd_errno(w == 0 ? EIO : errno); break; }
+            done += w;
+        }
+        if (!ok) break;
+    }
+    free(buf);
+    if (ok && fsync(out) != 0) { ok = NO; if (errorText) *errorText = hd_errno(errno); }
+    return ok;
+}
+
+// Always durable, including own files. Safety artifacts themselves are protected
+// from generic overwrite/delete: recursively backing up Backups is unbounded.
+// A new backup unit name: "20261111-175959-512-1".
+static NSString *hd_new_backup_stamp(void)
+{
+    static NSDateFormatter *fmt;
+    static uint64_t counter;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [NSDateFormatter new];
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        fmt.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        fmt.dateFormat = @"yyyyMMdd-HHmmss-SSS";
+        lock = [NSLock new];
+    });
+    [lock lock];
+    NSString *stamp = counter == UINT64_MAX ? nil :
+        [NSString stringWithFormat:@"%@-%llu", [fmt stringFromDate:NSDate.date], (unsigned long long)++counter];
+    [lock unlock];
+    return stamp;
+}
+
+// Backs up the open file into Backups/<stamp>/<original path>. `unitStamp`
+// puts several files into one unit (a deleted folder); nil makes a new one.
+static BOOL hd_backup_fd(NSString *path, int fd, NSString *unitStamp, NSString **backupPath, NSString **errorText)
+{
+    if (errorText) *errorText = nil;
+    NSString *original = HDCanonicalVarPath(path);
+    NSString *root = HDCanonicalVarPath(hd_backup_root());
+    if (!HDAbsolutePathGrammar(original) || hd_is_backup_storage_path(original)) {
+        hd_log(@"backup: refusing invalid path or mutation of backup storage: %@", path);
+        if (errorText) *errorText = HDLocalized(@"The path is invalid or belongs to backup storage.");
+        return NO;
+    }
+    NSString *stamp = unitStamp ?: hd_new_backup_stamp();
+    if (!stamp) {
+        if (errorText) *errorText = HDLocalized(@"Cannot allocate a backup name.");
+        return NO;
+    }
+    NSString *dest = [[root stringByAppendingPathComponent:stamp] stringByAppendingString:original];
+    int parent = HDCreateDirectoriesNoLinks(dest.stringByDeletingLastPathComponent);
+    if (parent < 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        return NO;
+    }
+    const char *name = dest.lastPathComponent.fileSystemRepresentation;
+    NSString *error = nil;
+    BOOL ok = NO;
+    // APFS clone first: a copy-on-write snapshot is independent, durable, and
+    // does not require a full-size duplicate for every edited file.
+    if (fclonefileat(fd, parent, name, 0) == 0) {
+        int cloned = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat clonedStat = {0}, sourceStat = {0};
+        if (cloned >= 0 && fstat(cloned, &clonedStat) == 0 && fstat(fd, &sourceStat) == 0 &&
+            clonedStat.st_size == sourceStat.st_size && fsync(cloned) == 0) {
+            ok = YES;
+        } else {
+            error = hd_errno(errno);
+        }
+        if (cloned >= 0) close(cloned);
+        if (!ok) {
+            unlinkat(parent, name, 0);
+            hd_log(@"backup: clone verification failed for %@ (%@)", path, error ?: @"unknown error");
+        }
+    } else {
+        int cloneError = errno;
+        hd_log(@"backup: clone unavailable for %@ (%@); streaming", path, hd_errno(cloneError));
+        struct stat sourceStat = {0};
+        struct statfs space = {0};
+        if (fstat(fd, &sourceStat) == 0 && fstatfs(parent, &space) == 0) {
+            unsigned long long available = (unsigned long long)space.f_bavail * (unsigned long long)space.f_bsize;
+            if ((unsigned long long)sourceStat.st_size > available) {
+                error = HDLocalized(@"Not enough free space for a full backup copy");
+                hd_log(@"backup: %@ (%@)", path, error);
+                if (errorText) *errorText = error;
+                close(parent);
+                return NO;
+            }
+        }
+        int out = HDOpenRegularAt(parent, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (out >= 0) {
+            ok = lseek(fd, 0, SEEK_SET) >= 0 && hd_stream(fd, out, &error);
+            if (close(out) != 0) ok = NO;
+        } else {
+            error = hd_errno(errno);
+        }
+        if (ok && fsync(parent) != 0) ok = NO;
+        if (!ok) unlinkat(parent, name, 0);
+    }
+    if (ok && fsync(parent) != 0) { ok = NO; error = hd_errno(errno); }
+    if (!ok) unlinkat(parent, name, 0);
+    close(parent);
+    hd_log(@"backup: %@ -> %@", path, ok ? dest : error ?: @"FAILED");
+    if (ok && backupPath) *backupPath = dest;
+    if (!ok && errorText) *errorText = error ?: HDLocalized(@"Backup copy failed.");
+    return ok;
+}
+
+NSString *hd_backup_original_path(NSString *backupPath)
+{
+    // Validate raw components before normalization, so traversal is never hidden.
+    if (!HDAbsolutePathGrammar(backupPath)) return nil;
+    NSString *rootPath = HDCanonicalVarPath(hd_backup_root());
+    if (!rootPath.length) return nil;
+    NSString *root = [rootPath stringByAppendingString:@"/"];
+    NSString *p = HDCanonicalVarPath(backupPath);
+    if (![p hasPrefix:root]) return nil;
+    NSArray *parts = [[p substringFromIndex:root.length] componentsSeparatedByString:@"/"];
+    if (parts.count < 2 || !HDBackupStampValid(parts[0])) return nil;
+    NSString *original = [@"/" stringByAppendingString:[[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)] componentsJoinedByString:@"/"]];
+    return HDAbsolutePathGrammar(original) ? original : nil;
+}
+
+#pragma mark - File operations
+
+static NSDictionary<NSString *, NSNumber *> *hd_version_for_stat(const struct stat *st)
+{
+    return @{ @"device": @(st->st_dev), @"inode": @(st->st_ino), @"size": @(st->st_size),
+              @"modifiedSeconds": @(st->st_mtimespec.tv_sec), @"modifiedNanoseconds": @(st->st_mtimespec.tv_nsec),
+              @"changedSeconds": @(st->st_ctimespec.tv_sec), @"changedNanoseconds": @(st->st_ctimespec.tv_nsec) };
+}
+
+NSDictionary<NSString *, NSNumber *> *hd_file_version(NSString *path)
+{
+    struct stat st;
+    if (!hd_stat(path, &st) || !S_ISREG(st.st_mode)) return nil;
+    return hd_version_for_stat(&st);
+}
+
+static BOOL hd_changed(NSString **errorText)
+{
+    if (errorText) *errorText = HDLocalized(@"The file changed after it was opened. Your edits were not written; reopen it and compare the changes.");
+    return NO;
+}
+
+#pragma mark - Files in use, SQLite database sets
+
+// EWOULDBLOCK from a non-blocking flock: another process holds a lock on the
+// file. On Apple systems flock and fcntl locks conflict, so this is also what
+// an app's open SQLite connection looks like (it showed as "errno 35").
+static NSString *hd_in_use_text(void)
+{
+    return HDLocalized(@"Another app is using this file and has locked it. Quit that app and try again.");
+}
+
+static NSString *hd_lock_error(int err)
+{
+    return err == EWOULDBLOCK ? hd_in_use_text() : hd_errno(err);
+}
+
+static NSArray<NSString *> *hd_sqlite_companion_suffixes(void)
+{
+    return @[@"-wal", @"-shm", @"-journal"];
+}
+
+NSString *hd_sqlite_family_base(NSString *name)
+{
+    for (NSString *suffix in hd_sqlite_companion_suffixes()) {
+        if (name.length > suffix.length && [name hasSuffix:suffix]) return [name substringToIndex:name.length - suffix.length];
+    }
+    return name;
+}
+
+BOOL hd_sqlite_is_companion(NSString *name)
+{
+    return ![hd_sqlite_family_base(name) isEqualToString:name];
+}
+
+NSArray<NSNumber *> *hd_sqlite_family_order(NSArray<NSString *> *paths)
+{
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:paths.count];
+    for (int companions = 0; companions < 2; companions++) {
+        for (NSUInteger i = 0; i < paths.count; i++) {
+            if (hd_sqlite_is_companion(paths[i].lastPathComponent) == (companions == 1)) [order addObject:@(i)];
+        }
+    }
+    return order;
+}
+
+// Whether another process holds a lock on the regular file at `path`. A file
+// that can't be opened (missing, refused) is not "in use": the operation
+// itself reports why it fails. Only this probe's own lock is ever taken, and
+// it is released at once.
+static BOOL hd_locked_by_other(NSString *path)
+{
+    const char *p = path.fileSystemRepresentation;
+    int fd = HDOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0 && hd_is_denied(errno) && hd_grant(path.stringByDeletingLastPathComponent)) fd = HDOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0 && hd_is_denied(errno) && hd_grant(path)) fd = HDOpenRegularAt(AT_FDCWD, p, O_RDONLY, 0);
+    if (fd < 0) return NO;
+    BOOL locked = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    close(fd);
+    return locked;
+}
+
+NSString *hd_sqlite_family_locked_member(NSString *path)
+{
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSString *base = hd_sqlite_family_base(path.lastPathComponent);
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithObject:base];
+    for (NSString *suffix in hd_sqlite_companion_suffixes()) [names addObject:[base stringByAppendingString:suffix]];
+    for (NSString *name in names) {
+        if (hd_locked_by_other([dir stringByAppendingPathComponent:name])) return name;
+    }
+    return nil;
+}
+
+NSString *hd_sqlite_family_refusal_text(NSString *name, NSString *lockedName)
+{
+    if (!lockedName) return nil;
+    if ([lockedName isEqualToString:name]) return hd_in_use_text();
+    return HDLocalizedFormat(@"Not changed: %@ belongs to the same SQLite database and another app is using it. Its files are only changed together. Quit that app and try again.", lockedName);
+}
+
+NSString *hd_sqlite_family_refusal(NSString *path)
+{
+    return hd_sqlite_family_refusal_text(path.lastPathComponent, hd_sqlite_family_locked_member(path));
+}
+
+// A database nobody has open can still keep committed rows in its -wal (or
+// a hot -journal) that aren't in the main file yet. Moving or renaming the
+// main file or that companion alone splits them and loses those rows.
+NSString *hd_sqlite_family_pending_refusal(NSString *path)
+{
+    NSString *name = path.lastPathComponent;
+    NSString *base = hd_sqlite_family_base(name);
+    if ([name hasSuffix:@"-shm"]) return nil;   // rebuilt by SQLite, holds no rows
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    struct stat st;
+    if (lstat([dir stringByAppendingPathComponent:base].fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    for (NSString *suffix in @[@"-wal", @"-journal"]) {
+        NSString *companion = [base stringByAppendingString:suffix];
+        if (lstat([dir stringByAppendingPathComponent:companion].fileSystemRepresentation, &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_size > 0)
+            return HDLocalizedFormat(@"Not changed: %@ holds changes of the same SQLite database that aren't in %@ yet. Moving or renaming one of its files alone would lose them.", companion, base);
+    }
+    return nil;
+}
+
+NSString *hd_sqlite_family_skipped_text(NSString *failedName)
+{
+    return HDLocalizedFormat(@"Not changed: %@ of the same SQLite database failed, and its files are only changed together.", failedName);
+}
+
+typedef struct {
+    int fd;
+    int parent;
+    struct stat before;
+} HDMutation;
+
+static void hd_mutation_close(HDMutation *mutation)
+{
+    if (mutation->fd >= 0) close(mutation->fd);
+    if (mutation->parent >= 0) close(mutation->parent);
+    mutation->fd = mutation->parent = -1;
+}
+
+// Revalidate the descriptor, directory entry, and the current parent path. A
+// pathname swap never redirects backup, mutation, or rollback to the new inode.
+static BOOL hd_mutation_current(NSString *path, HDMutation *mutation, BOOL version, NSString **errorText)
+{
+    struct stat current, entry, parent, currentParent;
+    int checkParent = HDOpenDirectoryNoLinksFlags(path.stringByDeletingLastPathComponent, O_SEARCH);
+    BOOL ok = checkParent >= 0 && fstat(checkParent, &currentParent) == 0 &&
+        fstat(mutation->parent, &parent) == 0 && HDSameObject(&parent, &currentParent) &&
+        fstat(mutation->fd, &current) == 0 && S_ISREG(current.st_mode) &&
+        fstatat(mutation->parent, path.lastPathComponent.fileSystemRepresentation, &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(entry.st_mode) && HDSameObject(&entry, &current) && HDSameObject(&current, &mutation->before);
+    if (checkParent >= 0) close(checkParent);
+    if (ok && version) ok = [hd_version_for_stat(&current) isEqualToDictionary:hd_version_for_stat(&mutation->before)];
+    return ok ? YES : hd_changed(errorText);
+}
+
+static BOOL hd_mutation_open(NSString *path, NSDictionary *expected, HDMutation *mutation, int flags, NSString **errorText)
+{
+    *mutation = (HDMutation){ .fd = -1, .parent = -1 };
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path))) { if (errorText) *errorText = HDLocalized(@"Invalid file path"); return NO; }
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be overwritten or deleted through the file browser.");
+        return NO;
+    }
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    mutation->parent = HDOpenDirectoryNoLinksFlags(parent, O_SEARCH);
+    if (mutation->parent < 0 && hd_is_denied(errno) && hd_grant(parent)) mutation->parent = HDOpenDirectoryNoLinksFlags(parent, O_SEARCH);
+    if (mutation->parent >= 0) {
+        mutation->fd = HDOpenRegularAt(mutation->parent, path.lastPathComponent.fileSystemRepresentation, flags, 0);
+        if (mutation->fd < 0 && hd_is_denied(errno) && hd_grant(path))
+            mutation->fd = HDOpenRegularAt(mutation->parent, path.lastPathComponent.fileSystemRepresentation, flags, 0);
+    }
+    if (mutation->fd < 0) { if (errorText) *errorText = hd_errno(errno); hd_mutation_close(mutation); return NO; }
+    // Before taking our own lock (the probe would see it). A live database's
+    // -wal is not locked by SQLite, only the main file and -shm are: changing
+    // one file of a set another app has open loses its committed rows.
+    NSString *refusal = hd_sqlite_family_refusal(path);
+    if (refusal) {
+        hd_log(@"%@: in use by another process (SQLite set)", path);
+        if (errorText) *errorText = refusal;
+        hd_mutation_close(mutation); return NO;
+    }
+    if (flock(mutation->fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        // Some providers do not implement locks. Keep descriptor/version checks;
+        // this is advisory serialization, not atomicity against other writers.
+        if (err != ENOTSUP && err != EOPNOTSUPP && err != ENOSYS) {
+            if (errorText) *errorText = hd_lock_error(err);
+            hd_mutation_close(mutation); return NO;
+        }
+        hd_log(@"advisory locking unsupported: %@", path);
+    }
+    if (fstat(mutation->fd, &mutation->before) != 0 ||
+        (expected && ![hd_version_for_stat(&mutation->before) isEqualToDictionary:expected]) ||
+        !hd_mutation_current(path, mutation, YES, errorText)) {
+        hd_changed(errorText); hd_mutation_close(mutation); return NO;
+    }
+    HD_MUTATION_HOOK(@"verified", path);
+    return YES;
+}
+
+static BOOL hd_mutation_backup_into(NSString *path, HDMutation *mutation, NSString *unitStamp, NSString **backup, NSString **errorText)
+{
+    if (!hd_mutation_current(path, mutation, YES, errorText)) return NO;
+    NSString *backupError = nil;
+    if (!hd_backup_fd(path, mutation->fd, unitStamp, backup, &backupError)) {
+        if (errorText) *errorText = HDLocalizedFormat(@"Backup of the current file failed, nothing was written: %@", backupError ?: HDLocalized(@"unknown error"));
+        return NO;
+    }
+    HD_MUTATION_HOOK(@"backedUp", path);
+    return hd_mutation_current(path, mutation, YES, errorText);
+}
+
+static BOOL hd_mutation_backup(NSString *path, HDMutation *mutation, NSString **backup, NSString **errorText)
+{
+    return hd_mutation_backup_into(path, mutation, nil, backup, errorText);
+}
+
+static BOOL hd_restore_backup_fd(HDMutation *mutation, NSString *backup, NSString **errorText)
+{
+    int in = HDOpenRegularAt(AT_FDCWD, backup.fileSystemRepresentation, O_RDONLY, 0);
+    if (in < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    // This is still the original, locked descriptor, never a reopened pathname.
+    BOOL ok = lseek(mutation->fd, 0, SEEK_SET) >= 0 && ftruncate(mutation->fd, 0) == 0 &&
+        hd_stream(in, mutation->fd, errorText);
+    close(in);
+    return ok;
+}
+
+static BOOL hd_pread_exact(int fd, void *buffer, size_t length, off_t offset)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = pread(fd, (uint8_t *)buffer + done, length - done, offset + (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (n == 0) errno = EIO; return NO; }
+        done += (size_t)n;
+    }
+    return YES;
+}
+
+// Compare a complete intended document, or the complete backup with patches
+// overlaid in write order. Buffers stay bounded even for a very large hex file.
+static NSDictionary *hd_verified_saved_version(HDMutation *mutation, NSData *data,
+                                               NSDictionary<NSNumber *, NSData *> *runs)
+{
+    struct stat before, after;
+    if (fstat(mutation->fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size < 0) return nil;
+    uint8_t expected[65536], actual[65536];
+    BOOL ok = YES;
+    if (data) {
+        if ((unsigned long long)before.st_size != data.length) return nil;
+        for (unsigned long long offset = 0; offset < data.length && ok; ) {
+            size_t count = (size_t)MIN((unsigned long long)sizeof(expected), (unsigned long long)data.length - offset);
+            memcpy(expected, (const uint8_t *)data.bytes + (NSUInteger)offset, count);
+            ok = hd_pread_exact(mutation->fd, actual, count, (off_t)offset) &&
+                 memcmp(expected, actual, count) == 0;
+            offset += count;
+        }
+    } else {
+        // A patch leaves every unedited byte untouched. The descriptor was
+        // pinned and version-checked; verifying the changed runs is sufficient
+        // and avoids reading the entire file for a one-byte edit.
+        if (!runs || (unsigned long long)before.st_size != (unsigned long long)mutation->before.st_size) return nil;
+        for (NSNumber *key in runs) {
+            NSData *run = runs[key];
+            unsigned long long start = key.unsignedLongLongValue;
+            if (!HDPatchRangeValid(start, run.length, (unsigned long long)before.st_size)) return nil;
+            for (NSUInteger done = 0; done < run.length && ok; ) {
+                size_t count = (size_t)MIN((NSUInteger)sizeof(expected), run.length - done);
+                ok = hd_pread_exact(mutation->fd, actual, count, (off_t)(start + done)) &&
+                     memcmp((const uint8_t *)run.bytes + done, actual, count) == 0;
+                done += (NSUInteger)count;
+            }
+            if (!ok) break;
+        }
+    }
+    if (!ok || fstat(mutation->fd, &after) != 0 ||
+        ![hd_version_for_stat(&before) isEqualToDictionary:hd_version_for_stat(&after)]) return nil;
+    return hd_version_for_stat(&after);
+}
+
+static BOOL hd_mutation_finish(NSString *path, HDMutation *mutation, NSString *backup, BOOL ok,
+                               NSString *failure, NSString **errorText, NSDictionary **savedVersion,
+                               NSData *expectedData, NSDictionary<NSNumber *, NSData *> *expectedRuns)
+{
+    if (savedVersion) *savedVersion = nil;
+    NSDictionary *verifiedVersion = nil;
+    BOOL rollbackAllowed = YES;
+    if (ok && fsync(mutation->fd) != 0) { ok = NO; failure = hd_errno(errno); }
+    HD_MUTATION_HOOK(@"written", path);
+    if (ok && !hd_mutation_current(path, mutation, NO, errorText)) {
+        ok = NO; failure = HDLocalized(@"The target path was replaced during writing");
+    }
+    if (ok && (expectedData || expectedRuns)) {
+        verifiedVersion = hd_verified_saved_version(mutation, expectedData, expectedRuns);
+        if (!verifiedVersion || !hd_mutation_current(path, mutation, NO, errorText)) {
+            ok = NO;
+            rollbackAllowed = NO; // A concurrent writer may own the newer contents.
+            failure = HDLocalized(@"Saved contents could not be verified; possible concurrent modification");
+        }
+    }
+    if (!ok) {
+        NSString *rollbackError = nil;
+        BOOL restored = rollbackAllowed && backup && hd_restore_backup_fd(mutation, backup, &rollbackError);
+        if (errorText) *errorText = [NSString stringWithFormat:@"%@; %@. Backup: %@", failure ?: HDLocalized(@"Write failed"),
+            restored ? @"the original descriptor contents were restored" :
+            (rollbackAllowed ? [@"rollback failed: " stringByAppendingString:rollbackError ?: HDLocalized(@"unknown error")] :
+             @"no rollback was attempted to avoid overwriting concurrent changes"), backup ?: @"none"];
+    }
+    // Rollback must finish before close releases the lock. A close failure has
+    // no safe reopen/rollback path; retain the durable backup and report it.
+    if (close(mutation->fd) != 0 && ok) {
+        ok = NO;
+        if (errorText) *errorText = HDLocalizedFormat(@"Close failed: %@. Backup: %@", hd_errno(errno), backup);
+    }
+    mutation->fd = -1;
+    hd_mutation_close(mutation);
+    if (ok && savedVersion) *savedVersion = verifiedVersion;
+    return ok;
+}
+
+NSArray<NSString *> *hd_sweep_children(NSString *dir, double seconds)
+{
+    NSString *canonical = hd_norm(dir);
+    if (!canonical.length) return nil;
+    NSArray<NSDictionary<NSString *, id> *> *swept =
+        HDEngineSweep(canonical, 12000000, seconds > 0 ? seconds : 6.0);
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    for (NSDictionary *entry in swept) {
+        NSString *path = entry[@"path"];
+        if (![path isKindOfClass:NSString.class]) continue;
+        if (![[path stringByDeletingLastPathComponent] isEqualToString:canonical]) continue;
+        NSString *name = path.lastPathComponent;
+        if (name.length && ![name hasPrefix:@"."]) [names addObject:name];
+    }
+    if (!names.count) return nil;
+    return [names.allObjects sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+}
+
+NSString *hd_symlink_target(NSString *path)
+{
+    char buffer[PATH_MAX];
+    ssize_t length = readlink(path.fileSystemRepresentation, buffer, sizeof(buffer) - 1);
+    if (length <= 0) return nil;
+    buffer[length] = 0;
+    NSString *target = @(buffer);
+    if (![target hasPrefix:@"/"]) {
+        target = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:target];
+    }
+    return target;
+}
+
+NSArray<NSDictionary<NSString *, NSString *> *> *hd_mobile_root_entries(NSString **failureText)
+{
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[@"Containers", @"Media", @"Library", @"Documents", @"Downloads",
+                  @"tmp", @"Caches", @"Books", @"Music", @"Podcasts", @"Movies",
+                  @"Public", @"PhotoData", @"Preferences", @"Applications"];
+    });
+    // Listing the root must be instant. lstat needs no token, so the names and
+    // their kinds come from it alone; the grant happens when a folder is
+    // actually opened. The two sets below are the measured boundary: these four
+    // open, these three never do, the rest are offered and will explain
+    // themselves if they refuse.
+    static NSSet<NSString *> *reachable;
+    static NSSet<NSString *> *blocked;
+    static dispatch_once_t setsOnce;
+    dispatch_once(&setsOnce, ^{
+        reachable = [NSSet setWithArray:@[@"Containers", @"Media", @"Library", @"Documents"]];
+        blocked = [NSSet setWithArray:@[@"Downloads", @"tmp", @"Applications"]];
+    });
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    NSString *root = @"/private/var/mobile";
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *entries = [NSMutableArray array];
+    for (NSString *name in names) {
+        NSString *path = [root stringByAppendingPathComponent:name];
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) != 0) continue;
+        BOOL available = ![blocked containsObject:name];
+        [entries addObject:@{@"name": name, @"path": path, @"ok": available ? @"1" : @"0"}];
+    }
+    hd_log(@"root: listed %lu names in %.0f ms (no grants)", (unsigned long)entries.count,
+           (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
+    (void)reachable;
+    if (failureText && !entries.count) *failureText = HDLocalized(@"Nothing to list");
+    return entries.count ? entries : nil;
+}
+
+static NSString *hd_diag_type(mode_t mode)
+{
+    if (S_ISDIR(mode)) return @"dir";
+    if (S_ISREG(mode)) return @"file";
+    if (S_ISLNK(mode)) return @"symlink";
+    if (S_ISCHR(mode)) return @"chardev";
+    if (S_ISBLK(mode)) return @"blockdev";
+    if (S_ISFIFO(mode)) return @"fifo";
+    if (S_ISSOCK(mode)) return @"socket";
+    return @"other";
+}
+
+NSString *hd_diag_path(NSString *path)
+{
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"diag: %@\n", path];
+
+    struct stat lst;
+    int lstatError = lstat(path.fileSystemRepresentation, &lst);
+    [out appendFormat:@"  lstat=%d errno=%d\n", lstatError, lstatError == 0 ? 0 : errno];
+    if (lstatError == 0) {
+        [out appendFormat:@"  type=%@ mode=%o uid=%u gid=%u ino=%llu dev=%d nlink=%u size=%lld\n",
+         hd_diag_type(lst.st_mode), (unsigned)lst.st_mode,
+         (unsigned)lst.st_uid, (unsigned)lst.st_gid,
+         (unsigned long long)lst.st_ino, lst.st_dev,
+         (unsigned)lst.st_nlink, (long long)lst.st_size];
+    }
+
+    struct stat st;
+    int statError = stat(path.fileSystemRepresentation, &st);
+    [out appendFormat:@"  stat=%d errno=%d\n", statError, statError == 0 ? 0 : errno];
+    if (statError == 0) {
+        [out appendFormat:@"  statType=%@ statIno=%llu statDev=%d\n",
+         hd_diag_type(st.st_mode), (unsigned long long)st.st_ino, st.st_dev];
+    }
+
+    char link[PATH_MAX];
+    ssize_t linkLength = readlink(path.fileSystemRepresentation, link, sizeof(link) - 1);
+    if (linkLength > 0) {
+        link[linkLength] = 0;
+        [out appendFormat:@"  readlink=%s\n", link];
+    } else {
+        [out appendFormat:@"  readlink errno=%d\n", errno];
+    }
+
+    struct statfs sfs;
+    int fsError = statfs(path.fileSystemRepresentation, &sfs);
+    [out appendFormat:@"  statfs=%d errno=%d\n", fsError, fsError == 0 ? 0 : errno];
+    if (fsError == 0) {
+        [out appendFormat:@"  fsid=%d,%d fsType=%s\n", sfs.f_fsid.val[0], sfs.f_fsid.val[1], sfs.f_fstypename];
+    }
+
+    NSError *bookmarkError = nil;
+    NSData *bookmark = [[NSURL fileURLWithPath:path] bookmarkDataWithOptions:0
+                                             includingResourceValuesForKeys:nil
+                                                              relativeToURL:nil
+                                                                    error:&bookmarkError];
+    [out appendFormat:@"  bookmark=%lu error=%@\n", (unsigned long)bookmark.length,
+     bookmark.length ? @"none" : [NSString stringWithFormat:@"%@ %ld", bookmarkError.domain, (long)bookmarkError.code]];
+
+    unsigned long long inode = HDEngineInodeForPath(path);
+    [out appendFormat:@"  inodeForPath=%llu\n", inode];
+
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    [out appendFormat:@"  open=%d errno=%d\n", fd, fd < 0 ? errno : 0];
+    if (fd >= 0) close(fd);
+
+    errno = 0;
+    DIR *dir = opendir(path.fileSystemRepresentation);
+    [out appendFormat:@"  readdir=%@ errno=%d\n", dir ? @"open" : @"refused", dir ? 0 : errno];
+    if (dir) closedir(dir);
+
+    // The token behind a path grant: what was asked for, what the daemon
+    // returned, and which object the token actually covers.
+    NSError *grantError = nil;
+    HDGrant *grant = HDEngineGrant(path, &grantError);
+    if (grant) {
+        [out appendFormat:@"  grant=token handle=%lld class=%@ bytes=%lu\n",
+         (long long)grant.handle, grant.tokenClass ?: @"?", (unsigned long)grant.tokenBytes];
+        [out appendFormat:@"  grantResolved=%@\n", grant.resolvedPath.length ? grant.resolvedPath : @"(empty)"];
+        [out appendFormat:@"  grantCovered=%@\n", grant.coveredPath.length ? grant.coveredPath : @"(unknown)"];
+        int fd2 = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        [out appendFormat:@"  openAfterGrant=%d errno=%d\n", fd2, fd2 < 0 ? errno : 0];
+        if (fd2 >= 0) close(fd2);
+        errno = 0;
+        DIR *afterDir = opendir(path.fileSystemRepresentation);
+        [out appendFormat:@"  readdirAfterGrant=%@ errno=%d\n", afterDir ? @"open" : @"refused", afterDir ? 0 : errno];
+        if (afterDir) closedir(afterDir);
+        HDEngineRelease(grant.handle);
+    } else {
+        [out appendFormat:@"  grant=refused error=%@\n", grantError.localizedDescription ?: @"?"];
+    }
+
+    // Every candidate item on its own: does the daemon issue a token, what
+    // does that token cover, and can the kernel open the requested path once
+    // it is consumed?
+    for (NSString *item in HDEngineItemsForPath(path)) {
+        NSString *itemResolved = nil;
+        NSString *itemCovered = nil;
+        int64_t itemHandle = -1;
+        NSError *itemError = nil;
+        BOOL issued = HDEngineProbeItem(item, &itemResolved, &itemCovered, &itemHandle, &itemError);
+        [out appendFormat:@"  item=%@ issued=%@ handle=%lld\n", item, issued ? @"yes" : @"no", (long long)itemHandle];
+        [out appendFormat:@"    resolved=%@\n", itemResolved ?: @"(none)"];
+        [out appendFormat:@"    covered=%@\n", itemCovered ?: @"(none)"];
+        if (issued) {
+            int openErrno = 0;
+            BOOL opens = HDEngineProbe(path, NULL, &openErrno);
+            [out appendFormat:@"    openAfterItem=%d errno=%d\n", opens ? 1 : 0, openErrno];
+            errno = 0;
+            DIR *dirAfter = opendir(path.fileSystemRepresentation);
+            [out appendFormat:@"    readdirAfterItem=%@ errno=%d\n", dirAfter ? @"open" : @"refused", dirAfter ? 0 : errno];
+            if (dirAfter) closedir(dirAfter);
+            HDEngineRelease(itemHandle);
+        } else {
+            [out appendFormat:@"    error=%@\n", itemError.localizedDescription ?: @"?"];
+        }
+    }
+
+    if (inode) {
+        NSError *fidError = nil;
+        HDGrant *raw = HDEngineGrantInode(inode, &fidError);
+        if (raw) {
+            [out appendFormat:@"  fid=%llu resolved=%@ covered=%@ token=%@ (%lu B)\n",
+             inode,
+             raw.resolvedPath.length ? raw.resolvedPath : @"(empty)",
+             raw.coveredPath.length ? raw.coveredPath : @"(unknown)",
+             raw.tokenClass, (unsigned long)raw.tokenBytes];
+            [out appendFormat:@"  fidOpen=%d\n", HDEngineOpens(raw.resolvedPath.length ? raw.resolvedPath : path) ? 1 : 0];
+            HDEngineRelease(raw.handle);
+        } else {
+            [out appendFormat:@"  fid=%llu error=%@\n", inode, fidError.localizedDescription ?: @"?"];
+        }
+    }
+    hd_log(@"%@", out);
+    return out;
+}
+
+NSString *hd_diag_selftest(void)
+{
+    NSMutableString *out = [NSMutableString stringWithString:@"diag: selftest\n"];
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *base = [documents stringByAppendingPathComponent:@"hd-selftest"];
+    [NSFileManager.defaultManager createDirectoryAtPath:base withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *plain = [base stringByAppendingPathComponent:@"plain.txt"];
+    [@"selftest" writeToFile:plain atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *sub = [base stringByAppendingPathComponent:@"sub"];
+    [NSFileManager.defaultManager createDirectoryAtPath:sub withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *linkFile = [base stringByAppendingPathComponent:@"link.txt"];
+    NSString *linkDir = [base stringByAppendingPathComponent:@"linkdir"];
+    [NSFileManager.defaultManager removeItemAtPath:linkFile error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:linkDir error:nil];
+    if (symlink(plain.fileSystemRepresentation, linkFile.fileSystemRepresentation) != 0)
+        [out appendFormat:@"  symlink(file) errno=%d\n", errno];
+    if (symlink(sub.fileSystemRepresentation, linkDir.fileSystemRepresentation) != 0)
+        [out appendFormat:@"  symlink(dir) errno=%d\n", errno];
+
+    for (NSString *path in @[plain, sub, linkFile, linkDir]) {
+        struct stat lst;
+        if (lstat(path.fileSystemRepresentation, &lst) != 0) {
+            [out appendFormat:@"  %@ lstat errno=%d\n", path.lastPathComponent, errno];
+            continue;
+        }
+        struct stat st;
+        int statResult = stat(path.fileSystemRepresentation, &st);
+        char linkTarget[PATH_MAX];
+        ssize_t linkLength = readlink(path.fileSystemRepresentation, linkTarget, sizeof(linkTarget) - 1);
+        NSString *target = @"(none)";
+        if (linkLength > 0) {
+            linkTarget[linkLength] = 0;
+            target = @(linkTarget);
+        }
+        [out appendFormat:@"  %@ type=%@ lstatIno=%llu lstatDev=%d stat=%d statIno=%llu statDev=%d readlink=%@\n",
+         path.lastPathComponent, hd_diag_type(lst.st_mode),
+         (unsigned long long)lst.st_ino, lst.st_dev,
+         statResult, statResult == 0 ? (unsigned long long)st.st_ino : 0ULL,
+         statResult == 0 ? st.st_dev : -1, target];
+        NSError *error = nil;
+        HDGrant *grant = HDEngineGrantInode((unsigned long long)lst.st_ino, &error);
+        if (grant) {
+            [out appendFormat:@"    fid=%llu resolved=%@ covered=%@ open=%d\n",
+             (unsigned long long)lst.st_ino,
+             grant.resolvedPath.length ? grant.resolvedPath : @"(empty)",
+             grant.coveredPath.length ? grant.coveredPath : @"(unknown)",
+             HDEngineOpens(grant.resolvedPath.length ? grant.resolvedPath : path) ? 1 : 0];
+            HDEngineRelease(grant.handle);
+        } else {
+            [out appendFormat:@"    fid=%llu error=%@\n", (unsigned long long)lst.st_ino,
+             error.localizedDescription ?: @"?"];
+        }
+    }
+    hd_log(@"%@", out);
+    return out;
+}
+
+static NSString *hd_diag_xattrs(NSString *path)
+{
+    char names[4096];
+    ssize_t length = listxattr(path.fileSystemRepresentation, names, sizeof(names), 0);
+    if (length < 0) return [NSString stringWithFormat:@"listxattr errno=%d", errno];
+    if (length == 0) return @"none";
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    for (ssize_t i = 0; i < length && list.count < 8; ) {
+        NSString *name = @(names + i);
+        i += (ssize_t)strlen(names + i) + 1;
+        char value[256];
+        ssize_t size = getxattr(path.fileSystemRepresentation, name.UTF8String, value, sizeof(value), 0, 0);
+        [list addObject:size >= 0 ? [NSString stringWithFormat:@"%@(%ld)", name, (long)size]
+                                  : [NSString stringWithFormat:@"%@(errno=%d)", name, errno]];
+    }
+    return [list componentsJoinedByString:@", "];
+}
+
+static NSString *hd_diag_acl(NSString *path)
+{
+    acl_t acl = acl_get_file(path.fileSystemRepresentation, ACL_TYPE_EXTENDED);
+    if (!acl) return [NSString stringWithFormat:@"acl_get_file errno=%d", errno];
+    ssize_t length = 0;
+    char *text = acl_to_text(acl, &length);
+    NSString *result = text ? [NSString stringWithFormat:@"%.*s", (int)MIN(length, (ssize_t)200), text]
+                            : [NSString stringWithFormat:@"acl_to_text errno=%d", errno];
+    if (text) acl_free(text);
+    acl_free(acl);
+    return result;
+}
+
+static void hd_diag_bookmark_semantics(NSString *path, NSMutableString *out)
+{
+    NSError *plainError = nil;
+    NSData *plain = [[NSURL fileURLWithPath:path] bookmarkDataWithOptions:0
+                                           includingResourceValuesForKeys:nil
+                                                            relativeToURL:nil
+                                                                  error:&plainError];
+    [out appendFormat:@"  bookmarkPlain=%lu error=%@\n", (unsigned long)plain.length,
+     plain.length ? @"none" : [NSString stringWithFormat:@"%@ %ld", plainError.domain, (long)plainError.code]];
+    if (plain.length) {
+        BOOL stale = NO;
+        NSError *resolveError = nil;
+        NSURL *url = [NSURL URLByResolvingBookmarkData:plain options:0 relativeToURL:nil
+                                 bookmarkDataIsStale:&stale error:&resolveError];
+        [out appendFormat:@"  bookmarkResolve=%@ stale=%d error=%@\n", url ? @"url" : @"nil", stale,
+         url ? @"none" : [NSString stringWithFormat:@"%@ %ld", resolveError.domain, (long)resolveError.code]];
+    }
+
+    // Security-scoped bookmark options are macOS-only: NSURLBookmarkCreation-
+    // WithSecurityScope and NSURLBookmarkResolutionWithSecurityScope are
+    // API_UNAVAILABLE(ios). The scope comes from the FileProvider wrapper
+    // instead, so the plain URL is what startAccessing is asked about.
+    [out appendFormat:@"  bookmarkScoped=API_UNAVAILABLE on iOS\n"];
+    if (plain.length) {
+        BOOL stale = NO;
+        NSError *resolveError = nil;
+        NSURL *url = [NSURL URLByResolvingBookmarkData:plain options:0 relativeToURL:nil
+                                 bookmarkDataIsStale:&stale error:&resolveError];
+        if (!url) return;
+        BOOL started = [url startAccessingSecurityScopedResource];
+        [out appendFormat:@"  startAccessingSecurityScopedResource=%d\n", started ? 1 : 0];
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        [out appendFormat:@"  openWhileAccessing=%d errno=%d\n", fd, fd < 0 ? errno : 0];
+        if (fd >= 0) close(fd);
+        errno = 0;
+        DIR *dir = opendir(path.fileSystemRepresentation);
+        [out appendFormat:@"  readdirWhileAccessing=%@ errno=%d\n", dir ? @"open" : @"refused", dir ? 0 : errno];
+        if (dir) closedir(dir);
+        if (started) [url stopAccessingSecurityScopedResource];
+    }
+
+}
+
+NSString *hd_diag_write_matrix(void)
+{
+    NSMutableString *out = [NSMutableString stringWithString:@"write matrix\n"];
+    NSString *container = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    container = [container stringByDeletingLastPathComponent];
+    NSArray<NSString *> *paths = @[
+        container ?: @"",
+        @"/private/var/mobile/Documents",
+        @"/private/var/mobile/Library",
+        @"/private/var/mobile/Media",
+        @"/private/var/mobile/Containers/Data/Application",
+        @"/private/var/mobile/Containers/Shared/AppGroup",
+    ];
+    for (NSString *path in paths) {
+        if (!path.length) continue;
+        BOOL granted = hd_grant(path);
+        errno = 0;
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_DIRECTORY);
+        int openErrno = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        errno = 0;
+        int accessResult = access(path.fileSystemRepresentation, W_OK);
+        int accessErrno = accessResult == 0 ? 0 : errno;
+        [out appendFormat:@"  %@\n    grant=%@ writeOpen=%d errno=%d (%@) accessW=%d/%d\n",
+         path, granted ? @"yes" : @"no", fd, openErrno,
+         openErrno == 0 ? @"allowed" : (openErrno == EISDIR ? @"allowed(EISDIR)" : (openErrno == EPERM ? @"denied(EPERM)" : @"other")),
+         accessResult, accessErrno];
+    }
+    hd_log(@"%@", out);
+    return out;
+}
+
+static void hd_write_attempt(NSString *dir, NSMutableString *out)
+{
+    NSString *folder = [dir stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@".hd-write-probe-%d", getpid()]];
+    errno = 0;
+    int mk = mkdir(folder.fileSystemRepresentation, 0755);
+    int mkErrno = mk == 0 ? 0 : errno;
+    [out appendFormat:@"    mkdir=%d errno=%d\n", mk, mkErrno];
+    if (mk != 0) {
+        NSString *direct = [dir stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@".hd-write-probe-%d.txt", getpid()]];
+        errno = 0;
+        int dfd = open(direct.fileSystemRepresentation, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        [out appendFormat:@"    createDirect=%d errno=%d\n", dfd, dfd < 0 ? errno : 0];
+        if (dfd >= 0) {
+            errno = 0;
+            ssize_t dw = write(dfd, "hd", 2);
+            [out appendFormat:@"    writeDirect=%ld errno=%d\n", (long)dw, dw < 0 ? errno : 0];
+            close(dfd);
+            unlink(direct.fileSystemRepresentation);
+        }
+        return;
+    }
+    NSString *file = [folder stringByAppendingPathComponent:@"probe.txt"];
+    errno = 0;
+    int fd = open(file.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    [out appendFormat:@"    create=%d errno=%d\n", fd, fd < 0 ? errno : 0];
+    if (fd < 0) { rmdir(folder.fileSystemRepresentation); return; }
+    errno = 0;
+    ssize_t written = write(fd, "hd", 2);
+    [out appendFormat:@"    write=%ld errno=%d\n", (long)written, written < 0 ? errno : 0];
+    close(fd);
+    errno = 0;
+    int removed = unlink(file.fileSystemRepresentation);
+    [out appendFormat:@"    unlink=%d errno=%d\n", removed, removed == 0 ? 0 : errno];
+    errno = 0;
+    int closed = rmdir(folder.fileSystemRepresentation);
+    [out appendFormat:@"    rmdir=%d errno=%d\n", closed, closed == 0 ? 0 : errno];
+}
+
+// Two phases per folder: with no token at all, then with this folder's own
+// grant consumed. A single measurement cannot tell "writable" from "writable
+// because an earlier browse left a token behind".
+NSString *hd_diag_write(void)
+{
+    NSMutableString *out = [NSMutableString stringWithString:@"write probe (no token, then granted)\n"];
+    NSString *container = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSArray<NSString *> *targets = @[
+        container ?: @"",
+        @"/private/var/mobile/Documents",
+        @"/private/var/mobile/Library",
+    ];
+    for (NSString *dir in targets) {
+        if (!dir.length) continue;
+        [out appendFormat:@"  %@\n", dir];
+        hd_grant_cache_purge();
+        [out appendFormat:@"    phase=noToken granted=no\n"];
+        hd_write_attempt(dir, out);
+        BOOL granted = hd_grant(dir);
+        [out appendFormat:@"    phase=granted granted=%@\n", granted ? @"yes" : @"no"];
+        hd_write_attempt(dir, out);
+        hd_grant_cache_purge();
+    }
+    hd_log(@"%@", out);
+    return out;
+}
+
+NSString *hd_diag_compare(void)
+{
+    hd_grant_cache_purge();
+    NSMutableString *out = [NSMutableString stringWithFormat:
+        @"diag: five-folder comparison (pid %d, cache purged)\n"
+        @"mechanisms: 1) siriactionsd wrapper scope -> sandbox_extension_consume; "
+        @"2) bookmark data -> URL only; 3) security-scoped URL: API unavailable on iOS; "
+        @"4) plain POSIX open/readdir\n", (int)getpid()];
+    NSArray<NSString *> *paths = @[
+        @"/private/var/mobile/Library",
+        @"/private/var/mobile/Documents",
+        @"/private/var/mobile/Downloads",
+        @"/private/var/mobile/tmp",
+        @"/private/var/mobile/Applications",
+    ];
+    BOOL dumpedStack = NO;
+    for (NSString *path in paths) {
+        [out appendFormat:@"\n== %@\n", path];
+        struct stat lst;
+        if (lstat(path.fileSystemRepresentation, &lst) != 0) {
+            [out appendFormat:@"  lstat errno=%d\n", errno];
+            continue;
+        }
+        [out appendFormat:@"  mode=%o type=%@ uid=%u gid=%u ino=%llu dev=%d nlink=%u flags=0x%x\n",
+         (unsigned)lst.st_mode, hd_diag_type(lst.st_mode), (unsigned)lst.st_uid, (unsigned)lst.st_gid,
+         (unsigned long long)lst.st_ino, lst.st_dev, (unsigned)lst.st_nlink, (unsigned)lst.st_flags];
+        struct statfs sfs;
+        if (statfs(path.fileSystemRepresentation, &sfs) == 0)
+            [out appendFormat:@"  fsid=%d,%d fsType=%s fsSubtype=%d mntFlags=0x%x\n",
+             sfs.f_fsid.val[0], sfs.f_fsid.val[1], sfs.f_fstypename, sfs.f_fssubtype, sfs.f_flags];
+        [out appendFormat:@"  xattrs=%@\n", hd_diag_xattrs(path)];
+        [out appendFormat:@"  acl=%@ (absent when acl_get_file answers ENOENT)\n", hd_diag_acl(path)];
+        hd_diag_bookmark_semantics(path, out);
+
+        int statErrno = 0, openErrno = 0;
+        BOOL opens = HDEngineProbe(path, &statErrno, &openErrno);
+        errno = 0;
+        DIR *dir = opendir(path.fileSystemRepresentation);
+        [out appendFormat:@"  probe statErrno=%d openErrno=%d opendir=%@ errno=%d\n",
+         statErrno, openErrno, dir ? @"open" : @"refused", dir ? 0 : errno];
+        if (dir) closedir(dir);
+        if (!opens && !dumpedStack) {
+            dumpedStack = YES;
+            NSArray<NSString *> *stack = [NSThread callStackSymbols];
+            NSUInteger limit = MIN(stack.count, (NSUInteger)8);
+            [out appendFormat:@"  callStack (first failure):\n"];
+            for (NSUInteger i = 0; i < limit; i++) [out appendFormat:@"    %@\n", stack[i]];
+        }
+
+        NSError *grantError = nil;
+        HDGrant *grant = HDEngineGrant(path, &grantError);
+        if (grant) {
+            [out appendFormat:@"  grant handle=%lld route=%@ bytes=%lu covered=%@\n",
+             (long long)grant.handle, grant.route == HDGrantRouteTraversal ? @"traversal" : @"inode",
+             (unsigned long)grant.tokenBytes, grant.coveredPath ?: @"(unknown)"];
+            // The only meaningful question: with this token consumed, does the
+            // path open and list?
+            int afterStat = 0, afterOpen = 0;
+            BOOL opensAfter = HDEngineProbe(path, &afterStat, &afterOpen);
+            errno = 0;
+            DIR *afterDir = opendir(path.fileSystemRepresentation);
+            [out appendFormat:@"  openAfterGrant=%d errno=%d statErrno=%d readdirAfterGrant=%@ errno=%d\n",
+             opensAfter ? 1 : 0, afterOpen, afterStat, afterDir ? @"open" : @"refused", afterDir ? 0 : errno];
+            if (afterDir) closedir(afterDir);
+            HDEngineRelease(grant.handle);
+            // Causality: with the handle gone, does the folder close again?
+            int releasedStat = 0, releasedOpen = 0;
+            HDEngineProbe(path, &releasedStat, &releasedOpen);
+            [out appendFormat:@"  openAfterRelease=%d errno=%d\n",
+             (releasedStat == 0 && releasedOpen == 0) ? 1 : 0, releasedOpen];
+        } else {
+            [out appendFormat:@"  grant=refused error=%@\n", grantError.localizedDescription ?: @"?"];
+        }
+        for (NSString *item in HDEngineItemsForPath(path)) {
+            NSString *resolved = nil, *covered = nil;
+            int64_t handle = -1;
+            NSError *itemError = nil;
+            BOOL issued = HDEngineProbeItem(item, &resolved, &covered, &handle, &itemError);
+            [out appendFormat:@"  item=%@ issued=%@ handle=%lld covered=%@ error=%@\n",
+             item, issued ? @"yes" : @"no", (long long)handle, covered ?: @"(none)",
+             issued ? @"none" : (itemError.localizedDescription ?: @"?")];
+            if (issued) HDEngineRelease(handle);
+        }
+    }
+    hd_log(@"%@", out);
+    return out;
+}
+
+NSArray<NSString *> *hd_list(NSString *dir, NSString **errorText)
+{
+    NSError *error = nil;
+    NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:&error];
+    if (!items) {
+        BOOL granted = hd_grant(dir);
+        if (granted) items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:&error];
+        if (!items && !granted && errorText)
+            *errorText = [NSString stringWithFormat:@"%@ — %@", error.localizedDescription ?: HDLocalized(@"Cannot list this folder"),
+                          HDLocalized(@"the engine did not grant this folder (see Log)")];
+    }
+    if (!items && errorText && !*errorText) *errorText = error.localizedDescription ?: HDLocalized(@"Cannot list this folder");
+    if (!items) {
+        // Keep the reason in errno, so callers can tell a refusal from a failure.
+        int err = [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileReadNoPermissionError ? EACCES : EIO;
+        for (NSError *e = error; e; e = e.userInfo[NSUnderlyingErrorKey]) {
+            if ([e.domain isEqualToString:NSPOSIXErrorDomain] && e.code > 0) { err = (int)e.code; break; }
+        }
+        errno = err;
+    }
+    return items;
+}
+
+static int hd_open(NSString *path, int flags, mode_t mode)
+{
+    if (flags & O_TRUNC) { errno = EINVAL; return -1; }
+    int fd = HDOpenRegularAt(AT_FDCWD, path.fileSystemRepresentation, flags, mode);
+    if (fd >= 0 || !hd_is_denied(errno)) return fd;
+    // The file's own folder first, then the file itself.
+    if (hd_grant(path.stringByDeletingLastPathComponent)) {
+        fd = HDOpenRegularAt(AT_FDCWD, path.fileSystemRepresentation, flags, mode);
+        if (fd >= 0 || !hd_is_denied(errno)) return fd;
+    }
+    if (!(flags & O_CREAT) && hd_grant(path)) fd = HDOpenRegularAt(AT_FDCWD, path.fileSystemRepresentation, flags, mode);
+    if (fd < 0) {
+        // Say why: a sandbox refusal (EPERM) and plain Unix permissions
+        // (EACCES: owner/mode don't allow it) need different fixes.
+        int err = errno;
+        struct stat st;
+        BOOL have = lstat(path.fileSystemRepresentation, &st) == 0;
+        hd_log(@"open %@ for %@ -> %@; file uid %d mode %o, we are uid %d", path,
+               (flags & O_ACCMODE) == O_RDONLY ? @"reading" : @"writing", hd_errno(err),
+               have ? (int)st.st_uid : -1, have ? (int)(st.st_mode & 07777) : 0, (int)getuid());
+        errno = err;
+    }
+    return fd;
+}
+
+NSData *hd_read(NSString *path, NSUInteger maxBytes, NSString **errorText)
+{
+    int fd = hd_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        return nil;
+    }
+    NSMutableData *data = [NSMutableData new];
+    uint8_t buf[65536];
+    for (;;) {
+        size_t want = sizeof(buf);
+        if (maxBytes && data.length + want > maxBytes) want = maxBytes - data.length;
+        if (want == 0) break;
+        ssize_t n = read(fd, buf, want);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errorText) *errorText = hd_errno(errno);
+            close(fd);
+            return nil;
+        }
+        if (n == 0) break;
+        [data appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fd);
+    return data;
+}
+
+static BOOL hd_write_all(int fd, NSData *data)
+{
+    const uint8_t *p = data.bytes;
+    NSUInteger left = data.length;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) { errno = EIO; return NO; }
+        p += n;
+        left -= (NSUInteger)n;
+    }
+    return YES;
+}
+
+// Writes, then flushes and closes, reporting the first failure of the three.
+static BOOL hd_finish_fd(int fd, BOOL ok, int *err)
+{
+    if (ok && fsync(fd) != 0) { ok = NO; *err = errno; }
+    if (close(fd) != 0 && ok) { ok = NO; *err = errno; }
+    return ok;
+}
+
+static BOOL hd_write_checked(NSString *path, NSData *data, NSDictionary *expected,
+                             NSDictionary **savedVersion, BOOL verify, NSString **errorText)
+{
+    if (savedVersion) *savedVersion = nil;
+    HDMutation mutation;
+    if (!hd_mutation_open(path, expected, &mutation, O_RDWR, errorText)) return NO;
+    NSString *backup = nil;
+    if (!hd_mutation_backup(path, &mutation, &backup, errorText)) { hd_mutation_close(&mutation); return NO; }
+    BOOL ok = lseek(mutation.fd, 0, SEEK_SET) >= 0 && ftruncate(mutation.fd, 0) == 0 && hd_write_all(mutation.fd, data);
+    NSString *failure = ok ? nil : hd_errno(errno);
+    return hd_mutation_finish(path, &mutation, backup, ok, failure, errorText, savedVersion, verify ? data : nil, nil);
+}
+
+BOOL hd_write_if_unchanged_get_version(NSString *path, NSData *data, NSDictionary *expected,
+                                      NSDictionary **savedVersion, NSString **errorText)
+{
+    return hd_write_checked(path, data, expected, savedVersion, YES, errorText);
+}
+
+BOOL hd_write_if_unchanged(NSString *path, NSData *data, NSDictionary *expected, NSString **errorText)
+{
+    return hd_write_checked(path, data, expected, nil, NO, errorText);
+}
+
+BOOL hd_write(NSString *path, NSData *data, NSString **errorText)
+{
+    return hd_write_if_unchanged(path, data, nil, errorText);
+}
+
+BOOL hd_write_from_file(NSString *path, NSString *source, NSString **errorText)
+{
+    return hd_write_from_file_with_backup(path, source, NULL, errorText);
+}
+
+static BOOL hd_write_from_file_checked(NSString *path, NSString *source, NSDictionary *expected,
+                                       NSString **backupUnit, NSString **errorText);
+
+BOOL hd_write_from_file_with_backup(NSString *path, NSString *source, NSString **backupUnit, NSString **errorText)
+{
+    return hd_write_from_file_checked(path, source, nil, backupUnit, errorText);
+}
+
+BOOL hd_write_from_file_if_unchanged(NSString *path, NSString *source, NSDictionary *expected, NSString **errorText)
+{
+    return hd_write_from_file_checked(path, source, expected, NULL, errorText);
+}
+
+BOOL hd_replace_file_from(NSString *path, NSString *source, BOOL *replaceable, NSString **errorText)
+{
+    *replaceable = NO;
+    NSDictionary *version = hd_file_version(path);   // lstat: a link is not a regular file
+    if (!version) return NO;
+    *replaceable = YES;
+    // New bytes under an old -wal would be read with the old rows applied.
+    NSString *refusal = hd_sqlite_family_pending_refusal(path);
+    if (refusal) { if (errorText) *errorText = refusal; return NO; }
+    BOOL ok = hd_write_from_file_checked(path, source, version, NULL, errorText);
+    hd_log(@"replace upload: %@: %@", path, ok ? @"OK" : errorText && *errorText ? *errorText : @"failed");
+    return ok;
+}
+
+static BOOL hd_write_from_file_checked(NSString *path, NSString *source, NSDictionary *expected,
+                                       NSString **backupUnit, NSString **errorText)
+{
+    if (backupUnit) *backupUnit = nil;
+    int in = HDOpenRegularAt(AT_FDCWD, source.fileSystemRepresentation, O_RDONLY, 0);
+    if (in < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    HDMutation mutation;
+    if (!hd_mutation_open(path, expected, &mutation, O_RDWR, errorText)) { close(in); return NO; }
+    struct stat src;
+    if (fstat(in, &src) != 0 || HDSameObject(&src, &mutation.before)) {
+        if (errorText) *errorText = HDLocalized(@"Source and destination are the same file");
+        close(in); hd_mutation_close(&mutation); return NO;
+    }
+    NSDictionary *sourceVersion = hd_version_for_stat(&src);
+    NSString *backup = nil;
+    if (!hd_mutation_backup(path, &mutation, &backup, errorText)) { close(in); hd_mutation_close(&mutation); return NO; }
+    HD_STREAM_HOOK(@"ready", source);
+    NSString *error = nil;
+    BOOL ok = lseek(mutation.fd, 0, SEEK_SET) >= 0 && ftruncate(mutation.fd, 0) == 0 && hd_stream(in, mutation.fd, &error);
+    struct stat srcAfter = {0};
+    if (ok && (fstat(in, &srcAfter) != 0 ||
+               ![sourceVersion isEqualToDictionary:hd_version_for_stat(&srcAfter)])) {
+        ok = NO;
+        error = HDLocalized(@"The source changed while it was being copied");
+    }
+    if (!ok && !error) error = hd_errno(errno);
+    close(in);
+    BOOL finished = hd_mutation_finish(path, &mutation, backup, ok, error, errorText, nil, nil, nil);
+    if (finished && backupUnit && backup.length) {
+        // Backups/<stamp>/<original path>: the unit is the stamp folder.
+        NSString *root = HDCanonicalVarPath(hd_backup_root());
+        NSString *canonical = HDCanonicalVarPath(backup);
+        if (root.length && [canonical hasPrefix:[root stringByAppendingString:@"/"]]) {
+            NSString *stamp = [[canonical substringFromIndex:root.length + 1] componentsSeparatedByString:@"/"].firstObject;
+            if (stamp.length) *backupUnit = [root stringByAppendingPathComponent:stamp];
+        }
+    }
+    return finished;
+}
+
+BOOL hd_backup_local_copy(NSString *originalPath, NSString *source, NSString **backupUnit, NSString **errorText)
+{
+    NSString *root = HDCanonicalVarPath(hd_backup_root());
+    NSString *stamp = nil;
+    if (*backupUnit) {
+        NSString *unit = HDCanonicalVarPath(*backupUnit);
+        stamp = unit.lastPathComponent;
+        if (!root.length || ![unit isEqualToString:[root stringByAppendingPathComponent:stamp]] || !HDBackupStampValid(stamp)) {
+            if (errorText) *errorText = HDLocalized(@"The path is invalid or belongs to backup storage.");
+            return NO;
+        }
+    } else {
+        stamp = hd_new_backup_stamp();
+        if (!stamp || !root.length) {
+            if (errorText) *errorText = HDLocalized(@"Cannot allocate a backup name.");
+            return NO;
+        }
+    }
+    int in = HDOpenRegularAt(AT_FDCWD, source.fileSystemRepresentation, O_RDONLY, 0);
+    if (in < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    BOOL ok = hd_backup_fd(originalPath, in, stamp, NULL, errorText);
+    close(in);
+    if (ok) *backupUnit = [root stringByAppendingPathComponent:stamp];
+    return ok;
+}
+
+BOOL hd_create_file_from(NSString *path, NSString *source, NSString **errorText)
+{
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be modified through the file browser.");
+        return NO;
+    }
+    NSString *canonical = HDCanonicalVarPath(path);
+    if (!HDAbsolutePathGrammar(canonical)) {
+        if (errorText) *errorText = HDLocalized(@"Invalid file path");
+        return NO;
+    }
+    // A new -wal or -journal next to a database another app has open would be
+    // read as part of it.
+    NSString *refusal = hd_sqlite_is_companion(path.lastPathComponent) ? hd_sqlite_family_refusal(path) : nil;
+    if (refusal) { if (errorText) *errorText = refusal; return NO; }
+    int in = hd_open(source, O_RDONLY, 0);
+    if (in < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        close(in);
+        return NO;
+    }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    int fd = HDOpenRegularAt(parent, name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 && hd_is_denied(errno) && hd_grant(parentPath))
+        fd = HDOpenRegularAt(parent, name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        close(parent); close(in);
+        return NO;
+    }
+    struct stat srcBefore = {0};
+    if (fstat(in, &srcBefore) != 0) {
+        close(fd); close(in);
+        unlinkat(parent, name, 0);   // before the close: the number may be reused
+        close(parent);
+        if (errorText) *errorText = HDLocalized(@"Cannot inspect the copy source");
+        return NO;
+    }
+    NSDictionary *sourceVersion = hd_version_for_stat(&srcBefore);
+    HD_STREAM_HOOK(@"ready", source);
+    NSString *error = nil;
+    BOOL ok = hd_stream(in, fd, &error);
+    struct stat srcAfter = {0};
+    if (ok && (fstat(in, &srcAfter) != 0 ||
+               ![sourceVersion isEqualToDictionary:hd_version_for_stat(&srcAfter)])) {
+        ok = NO;
+        error = HDLocalized(@"The source changed while it was being copied");
+    }
+    close(in);
+    if (close(fd) != 0 && ok) { ok = NO; error = hd_errno(errno); }
+    if (ok && fsync(parent) != 0) { ok = NO; error = hd_errno(errno); }
+    if (!ok) unlinkat(parent, name, 0);
+    close(parent);
+    hd_log(@"create: %@ from %@ -> %@", path, source.lastPathComponent, ok ? @"OK" : error);
+    if (!ok && errorText) *errorText = error;
+    return ok;
+}
+
+BOOL hd_copy_to_local(NSString *path, NSString *dest, NSString **errorText)
+{
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path)) || !HDAbsolutePathGrammar(HDCanonicalVarPath(dest))) {
+        if (errorText) *errorText = HDLocalized(@"Invalid copy path");
+        return NO;
+    }
+    if (hd_is_backup_storage_path(dest)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be modified through the file browser.");
+        return NO;
+    }
+    int in = hd_open(path, O_RDONLY, 0);
+    if (in < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    struct stat source, destination;
+    if (fstat(in, &source) != 0) { close(in); return NO; }
+    // stat intentionally follows a destination alias for this identity check.
+    if (stat(dest.fileSystemRepresentation, &destination) == 0 && HDSameObject(&source, &destination)) {
+        close(in); if (errorText) *errorText = HDLocalized(@"Source and destination are the same file"); return NO;
+    }
+    int parent = HDOpenDirectoryNoLinks(dest.stringByDeletingLastPathComponent);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); close(in); return NO; }
+    NSString *stage = [@".hd-local-copy-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    int out = HDOpenRegularAt(parent, stage.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (out < 0) { if (errorText) *errorText = hd_errno(errno); close(parent); close(in); return NO; }
+    BOOL ok = hd_stream(in, out, errorText);
+    struct stat after;
+    if (ok && (fstat(in, &after) != 0 || ![hd_version_for_stat(&source) isEqualToDictionary:hd_version_for_stat(&after)])) {
+        ok = NO; if (errorText) *errorText = HDLocalized(@"The source changed while it was copied");
+    }
+    close(in);
+    if (close(out) != 0 && ok) { ok = NO; if (errorText) *errorText = hd_errno(errno); }
+    // Recheck aliases after the potentially long stream, still before replacing.
+    if (ok && fstatat(parent, dest.lastPathComponent.fileSystemRepresentation, &destination, 0) == 0 && HDSameObject(&source, &destination)) {
+        ok = NO; if (errorText) *errorText = HDLocalized(@"Source and destination are the same file");
+    }
+    if (ok) {
+        struct stat entry;
+        if (fstatat(parent, dest.lastPathComponent.fileSystemRepresentation, &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+            !S_ISREG(entry.st_mode) && !S_ISLNK(entry.st_mode)) {
+            ok = NO; if (errorText) *errorText = HDLocalized(@"Destination is not a regular file");
+        }
+    }
+    if (ok && renameat(parent, stage.fileSystemRepresentation, parent, dest.lastPathComponent.fileSystemRepresentation) != 0) {
+        ok = NO; if (errorText) *errorText = hd_errno(errno);
+    }
+    if (ok && fsync(parent) != 0) { ok = NO; if (errorText) *errorText = hd_errno(errno); }
+    if (!ok) unlinkat(parent, stage.fileSystemRepresentation, 0);
+    close(parent);
+    return ok;
+}
+
+// Owner, then group (primary or supplementary), then others: the first class
+// that matches decides, as in the kernel's check.
+static BOOL hd_stat_allows(const struct stat *st, mode_t need)
+{
+    uid_t me = getuid();
+    if (me == 0) return YES;
+    if (st->st_uid == me) return (st->st_mode >> 6 & need) == need;
+    BOOL member = st->st_gid == getgid();
+    if (!member) {
+        gid_t groups[64];
+        int n = getgroups(64, groups);
+        for (int i = 0; i < n && !member; i++) member = groups[i] == st->st_gid;
+    }
+    if (member) return (st->st_mode >> 3 & need) == need;
+    return (st->st_mode & need) == need;
+}
+
+BOOL hd_stat_readable(const struct stat *st)
+{
+    return hd_stat_allows(st, S_ISDIR(st->st_mode) ? 5 : 4);   // r-x / r
+}
+
+NSString *hd_permission_hint(NSString *path, BOOL forWriting)
+{
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return nil;
+    uid_t me = getuid();
+    if (hd_stat_allows(&st, forWriting ? 2 : 4)) return nil;   // w / r
+    NSString *owner = st.st_uid == 0 ? @"root" : [NSString stringWithFormat:@"uid %d", (int)st.st_uid];
+    return HDLocalizedFormat(@"This file belongs to %@ (mode %o) and only its owner may %@ it. HD Files reaches the folder, but runs as mobile (uid %d), so no app can %@ this file.",
+            owner, st.st_mode & 07777, forWriting ? HDLocalized(@"change") : HDLocalized(@"read"), (int)me, forWriting ? HDLocalized(@"change") : HDLocalized(@"open"));
+}
+
+NSData *hd_read_range(NSString *path, unsigned long long offset, NSUInteger length, NSString **errorText)
+{
+    int fd = hd_open(path, O_RDONLY, 0);
+    if (fd < 0) { if (errorText) *errorText = hd_errno(errno); return nil; }
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    NSUInteger got = 0;
+    while (got < length) {
+        ssize_t n = pread(fd, (uint8_t *)data.mutableBytes + got, length - got, (off_t)(offset + got));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { if (errorText) *errorText = hd_errno(errno); close(fd); return nil; }
+        if (n == 0) break;
+        got += (NSUInteger)n;
+    }
+    close(fd);
+    data.length = got;
+    return data;
+}
+
+static BOOL hd_patch_checked(NSString *path, NSDictionary<NSNumber *, NSData *> *runs,
+                             NSDictionary *expected, NSDictionary **savedVersion, BOOL verify, NSString **errorText)
+{
+    if (savedVersion) *savedVersion = nil;
+    HDMutation mutation;
+    if (!hd_mutation_open(path, expected, &mutation, O_RDWR, errorText)) return NO;
+    unsigned long long size = (unsigned long long)mutation.before.st_size;
+    for (NSNumber *off in runs) {
+        if (!HDPatchRangeValid(off.unsignedLongLongValue, runs[off].length, size)) {
+            if (errorText) *errorText = HDLocalized(@"A change lies past the end of the file");
+            hd_mutation_close(&mutation); return NO;
+        }
+    }
+    NSString *backup = nil;
+    if (!hd_mutation_backup(path, &mutation, &backup, errorText)) { hd_mutation_close(&mutation); return NO; }
+    BOOL ok = YES;
+    int err = 0;
+    for (NSNumber *off in [runs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSData *run = runs[off];
+        for (NSUInteger done = 0; done < run.length; ) {
+            ssize_t n = pwrite(mutation.fd, (const uint8_t *)run.bytes + done, run.length - done, (off_t)(off.unsignedLongLongValue + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = NO; err = n == 0 ? EIO : errno; break; }
+            done += (NSUInteger)n;
+        }
+        if (!ok) break;
+    }
+    return hd_mutation_finish(path, &mutation, backup, ok, ok ? nil : hd_errno(err), errorText,
+                              savedVersion, nil, verify ? runs : nil);
+}
+
+BOOL hd_patch_if_unchanged_get_version(NSString *path, NSDictionary<NSNumber *, NSData *> *runs,
+                                      NSDictionary *expected, NSDictionary **savedVersion, NSString **errorText)
+{
+    return hd_patch_checked(path, runs, expected, savedVersion, YES, errorText);
+}
+
+BOOL hd_patch_if_unchanged(NSString *path, NSDictionary<NSNumber *, NSData *> *runs,
+                           NSDictionary *expected, NSString **errorText)
+{
+    return hd_patch_checked(path, runs, expected, nil, NO, errorText);
+}
+
+BOOL hd_patch(NSString *path, NSDictionary<NSNumber *, NSData *> *runs, NSString **errorText)
+{
+    return hd_patch_if_unchanged(path, runs, nil, errorText);
+}
+
+BOOL hd_backup_unit_deletable(NSString *path)
+{
+    NSString *canonical = HDCanonicalVarPath(path);
+    if (!HDAbsolutePathGrammar(canonical) || [canonical.lastPathComponent hasPrefix:@"."]) return NO;
+    // A unit is always a folder; a file or link with a unit-like name isn't
+    // one (review DR-07).
+    struct stat unitStat;
+    if (lstat(canonical.fileSystemRepresentation, &unitStat) != 0 || !S_ISDIR(unitStat.st_mode)) return NO;
+    NSString *parentPath = canonical.stringByDeletingLastPathComponent;
+    NSString *grandparentPath = parentPath.stringByDeletingLastPathComponent;
+    NSString *fileRoot = HDCanonicalVarPath(hd_backup_root());
+    NSString *appRoot = HDCanonicalVarPath(hd_app_backup_root());
+    if (fileRoot.length &&
+        [canonical hasPrefix:[fileRoot stringByAppendingString:@"/"]] &&
+        [parentPath isEqualToString:fileRoot]) return YES;
+    if (appRoot.length &&
+        [canonical hasPrefix:[appRoot stringByAppendingString:@"/"]] &&
+        ([parentPath isEqualToString:appRoot] || [grandparentPath isEqualToString:appRoot])) return YES;
+    return NO;
+}
+
+static BOOL hd_purge_root_matches(NSString *path, int fd);
+static BOOL hd_purge_fd(int fd, NSString *path, unsigned long long *freed, HDScanCancellation *cancellation);
+static BOOL hd_entry_is(int dir, const char *name, const struct stat *st);
+static BOOL hd_selection_changed(NSString **errorText);
+
+BOOL hd_delete_backup(NSString *path, NSString **errorText)
+{
+    if (!hd_backup_unit_deletable(path)) {
+        if (errorText) *errorText = HDLocalized(@"Only a complete backup unit can be deleted here.");
+        return NO;
+    }
+    NSString *canonical = HDCanonicalVarPath(path);
+    NSString *parentPath = canonical.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *name = canonical.lastPathComponent.fileSystemRepresentation;
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        close(parent);
+        return NO;
+    }
+    int rc;
+    if (S_ISDIR(st.st_mode)) {
+        // Purge the unit through a descriptor pinned to the examined folder;
+        // a unit replaced meanwhile is left alone.
+        unsigned long long ignored = 0;
+        int unit = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        struct stat unitSt;
+        BOOL same = unit >= 0 && fstat(unit, &unitSt) == 0 && HDSameObject(&unitSt, &st);
+        HD_TREE_HOOK(@"deleteBackupPurge", canonical);
+        BOOL purged = same && hd_purge_root_matches(canonical, unit) && hd_purge_fd(unit, canonical, &ignored, nil);
+        if (unit >= 0) close(unit);
+        if (!same) { close(parent); return hd_selection_changed(errorText); }
+        if (!purged) {
+            if (errorText) *errorText = HDLocalized(@"Could not remove everything inside the backup.");
+            close(parent);
+            return NO;
+        }
+        if (!hd_entry_is(parent, name, &st)) { close(parent); return hd_selection_changed(errorText); }
+        rc = unlinkat(parent, name, AT_REMOVEDIR);
+    } else {
+        if (!hd_entry_is(parent, name, &st)) { close(parent); return hd_selection_changed(errorText); }
+        rc = unlinkat(parent, name, 0);
+    }
+    int err = errno;
+    close(parent);
+    hd_log(@"delete backup: %@ -> %@", path, rc == 0 ? @"OK" : hd_errno(err));
+    if (rc != 0 && errorText) *errorText = hd_errno(err);
+    return rc == 0;
+}
+
+static int hd_open_directory_flags(NSString *path, int flags)
+{
+    int fd = HDOpenDirectoryNoLinksFlags(path, flags);
+    if (fd < 0 && hd_is_denied(errno) && hd_grant(path)) fd = HDOpenDirectoryNoLinksFlags(path, flags);
+    return fd;
+}
+
+static int hd_open_directory(NSString *path)
+{
+    return hd_open_directory_flags(path, O_RDONLY);
+}
+
+BOOL hd_create_file(NSString *path, NSData *data, NSString **errorText)
+{
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be modified through the file browser.");
+        return NO;
+    }
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path))) {
+        if (errorText) *errorText = HDLocalized(@"Invalid file path");
+        return NO;
+    }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    int fd = HDOpenRegularAt(parent, name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 && hd_is_denied(errno) && hd_grant(parentPath))
+        fd = HDOpenRegularAt(parent, name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        if (errorText) *errorText = hd_errno(errno);
+        close(parent);
+        return NO;
+    }
+    BOOL ok = hd_write_all(fd, data);
+    int err = errno;
+    ok = hd_finish_fd(fd, ok, &err);
+    if (ok && fsync(parent) != 0) { ok = NO; err = errno; }
+    if (!ok) unlinkat(parent, name, 0);
+    close(parent);
+    hd_log(@"create: %@ (%lu bytes) -> %@", path, (unsigned long)data.length, ok ? @"OK" : hd_errno(err));
+    if (!ok && errorText) *errorText = hd_errno(err);
+    return ok;
+}
+
+BOOL hd_create_dir(NSString *path, NSString **errorText)
+{
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be modified through the file browser.");
+        return NO;
+    }
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path))) {
+        if (errorText) *errorText = HDLocalized(@"Invalid folder path");
+        return NO;
+    }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    int rc = mkdirat(parent, name, 0755);
+    if (rc != 0 && hd_is_denied(errno) && hd_grant(parentPath))
+        rc = mkdirat(parent, name, 0755);
+    int err = errno;
+    if (rc == 0 && fsync(parent) != 0) { rc = -1; err = errno; }
+    close(parent);
+    hd_log(@"mkdir: %@ -> %@", path, rc == 0 ? @"OK" : hd_errno(err));
+    if (rc != 0 && errorText) *errorText = hd_errno(err);
+    return rc == 0;
+}
+
+NSDictionary<NSString *, NSNumber *> *hd_identity_for_stat(const struct stat *st)
+{
+    return @{ @"device": @(st->st_dev), @"inode": @(st->st_ino), @"type": @(st->st_mode & S_IFMT) };
+}
+
+NSDictionary<NSString *, NSNumber *> *hd_item_identity(NSString *path)
+{
+    struct stat st;
+    return hd_stat(path, &st) ? hd_identity_for_stat(&st) : nil;
+}
+
+// YES when no identity was given, or st is the object it describes.
+static BOOL hd_identity_matches(NSDictionary<NSString *, NSNumber *> *identity, const struct stat *st)
+{
+    return !identity || [hd_identity_for_stat(st) isEqualToDictionary:identity];
+}
+
+static BOOL hd_selection_changed(NSString **errorText)
+{
+    if (errorText) *errorText = HDLocalized(@"The item was moved, replaced or changed after it was selected. It was left as it is.");
+    return NO;
+}
+
+// The entry `name` in `dir` is still the object st describes (same identity
+// and type). Never follows a link.
+static BOOL hd_entry_is(int dir, const char *name, const struct stat *st)
+{
+    struct stat now;
+    return fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && HDSameObject(&now, st) &&
+        (now.st_mode & S_IFMT) == (st->st_mode & S_IFMT);
+}
+
+// Backs a regular file up (into `unitStamp`, or a new unit) and removes it.
+static BOOL hd_delete_regular(NSString *path, const struct stat *st, NSString *unitStamp, NSString **errorText)
+{
+    HDMutation mutation;
+    if (!hd_mutation_open(path, hd_version_for_stat(st), &mutation, O_RDONLY, errorText)) return NO;
+    NSString *backup = nil;
+    if (!hd_mutation_backup_into(path, &mutation, unitStamp, &backup, errorText)) { hd_mutation_close(&mutation); return NO; }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    // The name must still be the backed-up file right before it is unlinked.
+    if (!hd_entry_is(mutation.parent, name, &mutation.before)) { hd_mutation_close(&mutation); return hd_selection_changed(errorText); }
+    int rc = unlinkat(mutation.parent, name, 0);
+    int err = errno;
+    hd_mutation_close(&mutation);
+    if (rc != 0 && errorText) *errorText = hd_errno(err);
+    return rc == 0;
+}
+
+// As hd_delete_regular, but relative to a pinned folder descriptor `dir`
+// (a recursive delete): the file is opened through `dir`, the pathname must
+// still lead to `dir` (hd_mutation_current) before and after the backup, and
+// the entry must still be the backed-up file right before it is unlinked.
+static BOOL hd_delete_regular_at(int dir, NSString *path, const struct stat *st, NSString *unitStamp, NSString **errorText)
+{
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    HDMutation mutation = { .fd = -1, .parent = fcntl(dir, F_DUPFD_CLOEXEC, 0) };
+    if (mutation.parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    mutation.fd = HDOpenRegularAt(dir, name, O_RDONLY, 0);
+    if (mutation.fd < 0 && hd_is_denied(errno) && hd_grant(path)) mutation.fd = HDOpenRegularAt(dir, name, O_RDONLY, 0);
+    if (mutation.fd < 0) {
+        int err = errno;
+        hd_mutation_close(&mutation);
+        if (err == EINVAL) return hd_selection_changed(errorText);   // no longer a regular file
+        if (errorText) *errorText = hd_errno(err);
+        return NO;
+    }
+    NSString *refusal = hd_sqlite_family_refusal(path);
+    if (refusal) {
+        hd_mutation_close(&mutation);
+        if (errorText) *errorText = refusal;
+        return NO;
+    }
+    if (flock(mutation.fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        if (err != ENOTSUP && err != EOPNOTSUPP && err != ENOSYS) {
+            hd_mutation_close(&mutation);
+            if (errorText) *errorText = hd_lock_error(err);
+            return NO;
+        }
+    }
+    if (fstat(mutation.fd, &mutation.before) != 0 ||
+        ![hd_version_for_stat(&mutation.before) isEqualToDictionary:hd_version_for_stat(st)] ||
+        !hd_mutation_current(path, &mutation, YES, NULL)) {
+        hd_mutation_close(&mutation);
+        return hd_selection_changed(errorText);
+    }
+    NSString *backupError = nil;
+    if (!hd_backup_fd(path, mutation.fd, unitStamp, NULL, &backupError)) {
+        hd_mutation_close(&mutation);
+        if (errorText) *errorText = HDLocalizedFormat(@"Backup of the current file failed, nothing was written: %@", backupError ?: HDLocalized(@"unknown error"));
+        return NO;
+    }
+    HD_MUTATION_HOOK(@"backedUp", path);
+    if (!hd_mutation_current(path, &mutation, YES, NULL) || !hd_entry_is(dir, name, &mutation.before)) {
+        hd_mutation_close(&mutation);
+        return hd_selection_changed(errorText);
+    }
+    int rc = unlinkat(dir, name, 0);
+    int err = errno;
+    hd_mutation_close(&mutation);
+    if (rc != 0 && errorText) *errorText = hd_errno(err);
+    return rc == 0;
+}
+
+// Container roots and everything above them: deleting one would remove a
+// whole app's (or the system's) data, so folder deletes refuse them.
+BOOL hd_is_protected_folder(NSString *path)
+{
+    NSString *p = HDCanonicalVarPath(path);
+    NSArray<NSString *> *parents = @[
+        @"/private/var/mobile/Containers/Data/Application", @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+        @"/private/var/mobile/Containers/Data/InternalDaemon", @"/private/var/mobile/Containers/Shared/AppGroup",
+        @"/private/var/containers/Data/System", @"/private/var/containers/Shared/SystemGroup",
+        @"/private/var/containers/Bundle/Application",
+    ];
+    for (NSString *parent in parents) {
+        if ([parent hasPrefix:[p stringByAppendingString:@"/"]] || [p isEqualToString:parent]) return YES;   // the parent or above
+        if ([p.stringByDeletingLastPathComponent isEqualToString:parent]) return YES;                       // a container root
+    }
+    // Shallow system paths (/, /private, /private/var, /private/var/mobile…).
+    return p.pathComponents.count <= 5;
+}
+
+// One pinned folder of a recursive delete: its descriptor (opened without
+// following links), its identity, its path, and the children still to remove.
+@interface HDTreeFrame : NSObject {
+@public
+    int fd;
+    struct stat st;
+    NSString *path;
+    NSArray<NSString *> *children;
+    NSUInteger next;
+}
+@end
+@implementation HDTreeFrame
+- (instancetype)init { if ((self = [super init])) fd = -1; return self; }
+- (void)dealloc { if (fd >= 0) close(fd); }
+@end
+
+typedef struct {
+    NSString *stamp;
+    BOOL (^cancelled)(void);
+    void (^progress)(NSUInteger deleted);
+    NSUInteger deleted;
+    NSString *error;
+} HDTreeDelete;
+
+static BOOL hd_tree_fail(HDTreeDelete *ctx, NSString *path, NSString *error)
+{
+    ctx->error = [NSString stringWithFormat:@"%@: %@", path.lastPathComponent, error ?: @"failed"];
+    return NO;
+}
+
+static BOOL hd_tree_changed(HDTreeDelete *ctx, NSString *path)
+{
+    NSString *text = nil;
+    hd_selection_changed(&text);
+    return hd_tree_fail(ctx, path, text);
+}
+
+// The pathname still names the pinned folder (a cheap swap detector; every
+// removal itself stays descriptor-relative).
+static BOOL hd_tree_frame_current(NSString *path, const struct stat *st)
+{
+    struct stat now;
+    return hd_stat(path, &now) && S_ISDIR(now.st_mode) && HDSameObject(&now, st);
+}
+
+// Names in an open folder, read through a fresh descriptor of that folder.
+static NSArray<NSString *> *hd_tree_list(int fd, NSString *path, int *error)
+{
+    int listing = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (listing < 0 && hd_is_denied(errno) && hd_grant(path)) listing = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (listing < 0) { *error = errno; return nil; }
+    DIR *dir = fdopendir(listing);
+    if (!dir) { *error = errno; close(listing); return nil; }
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    int err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { err = errno; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)];
+        if (!name) { err = EILSEQ; break; }
+        [names addObject:name];
+    }
+    closedir(dir);
+    if (err) { *error = err; return nil; }
+    return names;
+}
+
+// Opens the folder `name` in `parent`, checks it is the object st describes,
+// and lists it.
+static HDTreeFrame *hd_tree_open(int parent, NSString *path, const struct stat *st, HDTreeDelete *ctx)
+{
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    HDTreeFrame *frame = [HDTreeFrame new];
+    frame->fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (frame->fd < 0 && hd_is_denied(errno) && hd_grant(path))
+        frame->fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (frame->fd < 0) {
+        if (errno == ENOTDIR || errno == ELOOP || errno == ENOENT) { hd_tree_changed(ctx, path); return nil; }
+        hd_tree_fail(ctx, path, hd_errno(errno));
+        return nil;
+    }
+    if (fstat(frame->fd, &frame->st) != 0 || !HDSameObject(&frame->st, st) || !S_ISDIR(frame->st.st_mode)) {
+        hd_tree_changed(ctx, path);
+        return nil;
+    }
+    frame->path = path;
+    int err = 0;
+    frame->children = hd_tree_list(frame->fd, path, &err);
+    if (!frame->children) { hd_tree_fail(ctx, path, hd_errno(err)); return nil; }
+    return frame;
+}
+
+// Removes one non-folder entry `name` of the pinned folder `dir` (at dirPath,
+// identity dirSt). Regular files are backed up first; links and special files
+// are removed as they are (never followed).
+static BOOL hd_tree_remove_leaf(int dir, NSString *dirPath, const struct stat *dirSt, NSString *path,
+                                const struct stat *st, HDTreeDelete *ctx)
+{
+    NSString *error = nil;
+    BOOL ok;
+    if (S_ISREG(st->st_mode)) {
+        ok = hd_delete_regular_at(dir, path, st, ctx->stamp, &error);
+    } else {
+        const char *name = path.lastPathComponent.fileSystemRepresentation;
+        HD_TREE_HOOK(@"deleteTreeUnlink", path);
+        if (!hd_tree_frame_current(dirPath, dirSt) || !hd_entry_is(dir, name, st)) return hd_tree_changed(ctx, path);
+        ok = unlinkat(dir, name, 0) == 0;
+        if (!ok) error = hd_errno(errno);
+    }
+    if (!ok) return hd_tree_fail(ctx, path, error);
+    ctx->deleted++;
+    if (ctx->progress) ctx->progress(ctx->deleted);
+    return YES;
+}
+
+// Iterative, descriptor-relative walk. Every folder is pinned by a descriptor
+// opened without following links; every child is opened or removed relative
+// to it. Before each removal the folder's pathname must still lead to the
+// pinned folder and the entry must still be the object that was examined, so
+// a folder moved or replaced mid-way stops the delete (fail closed) instead
+// of continuing into the replacement.
+static BOOL hd_tree_remove(int parent, NSString *parentPath, const struct stat *parentSt, NSString *path,
+                           const struct stat *rootSt, HDTreeDelete *ctx)
+{
+    if (!S_ISDIR(rootSt->st_mode)) return hd_tree_remove_leaf(parent, parentPath, parentSt, path, rootSt, ctx);
+    HDTreeFrame *root = hd_tree_open(parent, path, rootSt, ctx);
+    if (!root) return NO;
+    NSMutableArray<HDTreeFrame *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        if (ctx->cancelled && ctx->cancelled()) { ctx->error = HDLocalized(@"Cancelled"); return NO; }
+        HDTreeFrame *frame = stack.lastObject;
+        if (frame->next < frame->children.count) {
+            NSString *childPath = [frame->path stringByAppendingPathComponent:frame->children[frame->next++]];
+            HD_TREE_HOOK(@"deleteTreeChild", childPath);
+            if (!hd_tree_frame_current(frame->path, &frame->st)) return hd_tree_changed(ctx, frame->path);
+            struct stat st;
+            if (fstatat(frame->fd, childPath.lastPathComponent.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno == ENOENT) continue;   // gone meanwhile
+                return hd_tree_fail(ctx, childPath, hd_errno(errno));
+            }
+            if (S_ISDIR(st.st_mode)) {
+                if (stack.count > 128) { ctx->error = HDLocalized(@"Folders are nested too deeply"); return NO; }
+                HDTreeFrame *child = hd_tree_open(frame->fd, childPath, &st, ctx);
+                if (!child) return NO;
+                [stack addObject:child];
+            } else if (!hd_tree_remove_leaf(frame->fd, frame->path, &frame->st, childPath, &st, ctx)) {
+                return NO;
+            }
+            continue;
+        }
+        // Everything inside is gone: remove the folder itself from its parent.
+        [stack removeLastObject];
+        HDTreeFrame *up = stack.lastObject;
+        int dir = up ? up->fd : parent;
+        const char *name = frame->path.lastPathComponent.fileSystemRepresentation;
+        HD_TREE_HOOK(@"deleteTreeRemoveDir", frame->path);
+        if (!hd_tree_frame_current(up ? up->path : parentPath, up ? &up->st : parentSt) ||
+            !hd_tree_frame_current(frame->path, &frame->st) || !hd_entry_is(dir, name, &frame->st))
+            return hd_tree_changed(ctx, frame->path);
+        if (unlinkat(dir, name, AT_REMOVEDIR) != 0) return hd_tree_fail(ctx, frame->path, hd_errno(errno));
+    }
+    return YES;
+}
+
+BOOL hd_delete_tree_expecting(NSString *path, NSDictionary<NSString *, NSNumber *> *identity, BOOL (^cancelled)(void),
+                              void (^progress)(NSUInteger deleted), NSUInteger *deleted, NSString **backupUnit, NSString **errorText)
+{
+    if (deleted) *deleted = 0;
+    if (backupUnit) *backupUnit = nil;
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be overwritten or deleted through the file browser.");
+        return NO;
+    }
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path)) || hd_is_protected_folder(path)) {
+        if (errorText) *errorText = HDLocalized(@"This folder can't be deleted: it holds an app's or the system's data.");
+        return NO;
+    }
+    HDTreeDelete ctx = { .stamp = hd_new_backup_stamp(), .cancelled = cancelled, .progress = progress };
+    if (!ctx.stamp) { if (errorText) *errorText = HDLocalized(@"Cannot allocate a backup name."); return NO; }
+    // Pin the parent, then the selected item inside it (no links followed).
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    struct stat parentSt, st;
+    BOOL ok;
+    if (fstat(parent, &parentSt) != 0) {
+        ok = hd_tree_fail(&ctx, parentPath, hd_errno(errno));
+    } else if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+               !(hd_is_denied(errno) && hd_grant(parentPath) && fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0)) {
+        // Already gone: nothing to delete, unless a specific item was expected.
+        int err = errno;
+        ok = err == ENOENT && !identity;
+        if (!ok) {
+            if (err == ENOENT) hd_tree_changed(&ctx, path);
+            else hd_tree_fail(&ctx, path, hd_errno(err));
+        }
+    } else if (!hd_identity_matches(identity, &st)) {
+        ok = hd_tree_changed(&ctx, path);
+    } else {
+        ok = hd_tree_remove(parent, parentPath, &parentSt, path, &st, &ctx);
+    }
+    close(parent);
+    if (deleted) *deleted = ctx.deleted;
+    NSString *unit = [hd_backup_root() stringByAppendingPathComponent:ctx.stamp];
+    struct stat ust;
+    if (backupUnit) *backupUnit = lstat(unit.fileSystemRepresentation, &ust) == 0 ? unit : nil;
+    hd_log(@"delete folder: %@ -> %@, %lu items removed (unit %@)", path, ok ? @"OK" : ctx.error,
+           (unsigned long)ctx.deleted, ctx.stamp);
+    if (!ok && errorText) *errorText = ctx.error;
+    return ok;
+}
+
+BOOL hd_delete_tree(NSString *path, BOOL (^cancelled)(void), void (^progress)(NSUInteger deleted),
+                    NSUInteger *deleted, NSString **backupUnit, NSString **errorText)
+{
+    return hd_delete_tree_expecting(path, nil, cancelled, progress, deleted, backupUnit, errorText);
+}
+
+static NSString *hd_dirent_name(const struct dirent *entry)
+{
+    return [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)] ?: @"?";
+}
+
+HDTreeCount hd_tree_count(NSString *path, NSUInteger limit)
+{
+    HDTreeCount count = { 0, 0, 0, HDTreeCountExact };
+    struct stat st;
+    if (!hd_stat(path, &st)) {
+        if (errno != ENOENT) count.state = HDTreeCountUnreadable;
+        return count;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (S_ISREG(st.st_mode)) { count.regular = 1; count.bytes = (unsigned long long)st.st_size; }
+        else count.other = 1;
+        return count;
+    }
+    // Entries are read one at a time and counting stops at the limit even in
+    // the middle of a folder: a flat folder of a million files costs no more
+    // than `limit` stat calls and is never held in memory as a whole.
+    NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:path];
+    BOOL limited = NO;
+    while (pending.count && !limited) @autoreleasepool {
+        if (count.regular + count.other >= limit) { limited = YES; break; }
+        NSString *dir = pending.lastObject;
+        [pending removeLastObject];
+        DIR *listing = opendir(dir.fileSystemRepresentation);
+        if (!listing && hd_is_denied(errno) && hd_grant(dir)) listing = opendir(dir.fileSystemRepresentation);
+        if (!listing) { count.state = HDTreeCountUnreadable; continue; }
+        struct dirent *entry;
+        errno = 0;
+        while ((entry = readdir(listing))) @autoreleasepool {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            if (count.regular + count.other >= limit) { limited = YES; break; }
+            struct stat cs;
+            NSString *p = nil;
+            if (fstatat(dirfd(listing), entry->d_name, &cs, AT_SYMLINK_NOFOLLOW) != 0) {
+                p = [dir stringByAppendingPathComponent:hd_dirent_name(entry)];
+                if (!hd_stat(p, &cs)) { if (errno != ENOENT) count.state = HDTreeCountUnreadable; errno = 0; continue; }
+            }
+            if (S_ISDIR(cs.st_mode)) [pending addObject:p ?: [dir stringByAppendingPathComponent:hd_dirent_name(entry)]];
+            else if (S_ISREG(cs.st_mode)) { count.regular++; count.bytes += (unsigned long long)cs.st_size; }
+            else count.other++;
+            errno = 0;
+        }
+        if (!entry && errno != 0) count.state = HDTreeCountUnreadable;
+        closedir(listing);
+    }
+    if (limited && count.state != HDTreeCountUnreadable) count.state = HDTreeCountLimited;
+    // An unreadable part outranks the limit: the totals are not even a lower
+    // bound for what the delete will meet there.
+    return count;
+}
+
+BOOL hd_delete_expecting(NSString *path, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
+{
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be overwritten or deleted through the file browser.");
+        return NO;
+    }
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path))) {
+        if (errorText) *errorText = HDLocalized(@"Invalid file path");
+        return NO;
+    }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+        !(hd_is_denied(errno) && hd_grant(parentPath) &&
+          fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0)) {
+        if (errorText) *errorText = errno == ENOENT ? HDLocalized(@"Not found") : hd_errno(errno);
+        close(parent);
+        return NO;
+    }
+    if (!hd_identity_matches(identity, &st)) {
+        close(parent);
+        hd_log(@"delete: %@ -> changed since it was selected", path);
+        return hd_selection_changed(errorText);
+    }
+    if (S_ISREG(st.st_mode)) {
+        close(parent);
+        BOOL ok = hd_delete_regular(path, &st, nil, errorText);
+        hd_log(@"delete: %@ -> %@", path, ok ? @"OK" : (errorText && *errorText ? *errorText : @"failed"));
+        return ok;
+    }
+    int flags = S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0;
+    HD_TREE_HOOK(@"deleteReady", path);
+    // Links and special files have no backup: the name must still be the
+    // examined object right before it is removed.
+    int rc = -1;
+    if (hd_entry_is(parent, name, &st)) {
+        rc = unlinkat(parent, name, flags);
+        if (rc != 0 && hd_is_denied(errno) && hd_grant(parentPath) && hd_entry_is(parent, name, &st))
+            rc = unlinkat(parent, name, flags);
+    } else {
+        close(parent);
+        hd_log(@"delete: %@ -> changed before removal", path);
+        return hd_selection_changed(errorText);
+    }
+    int err = errno;
+    close(parent);
+    hd_log(@"delete: %@ -> %@", path, rc == 0 ? @"OK" : hd_errno(err));
+    if (rc != 0 && errorText) *errorText = err == ENOTEMPTY ? HDLocalized(@"Only empty folders can be deleted") : hd_errno(err);
+    return rc == 0;
+}
+
+BOOL hd_delete(NSString *path, NSString **errorText)
+{
+    return hd_delete_expecting(path, nil, errorText);
+}
+
+// Source-identity guard for rename and move: `name` in `from` must be the
+// selected object before the no-replace rename, and the renamed entry must
+// be that same object afterwards. A replacement that slipped in between is
+// put back (no-replace) and the operation fails.
+static BOOL hd_rename_checked(int from, const char *name, int to, const char *newName, NSString *sourcePath,
+                              NSArray<NSString *> *grants, NSDictionary<NSString *, NSNumber *> *identity,
+                              NSString *hookStage, NSString *hookPath, BOOL *changed)
+{
+    *changed = NO;
+    (void)hookStage; (void)hookPath;   // test hooks only
+    struct stat before, after;
+    if (fstatat(from, name, &before, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (!hd_is_denied(errno)) return NO;
+        for (NSString *grant in grants) hd_grant(grant);
+        if (fstatat(from, name, &before, AT_SYMLINK_NOFOLLOW) != 0) return NO;
+    }
+    if (!hd_identity_matches(identity, &before)) { *changed = YES; return NO; }
+    HD_TREE_HOOK(hookStage, hookPath);
+    // RENAME_EXCL: never replaces an item that is already there.
+    int rc = renameatx_np(from, name, to, newName, RENAME_EXCL);
+    if (rc != 0 && hd_is_denied(errno)) {
+        for (NSString *grant in grants) hd_grant(grant);
+        rc = renameatx_np(from, name, to, newName, RENAME_EXCL);
+    }
+    if (rc != 0) return NO;
+    if (fstatat(to, newName, &after, AT_SYMLINK_NOFOLLOW) == 0 && HDSameObject(&after, &before) &&
+        (after.st_mode & S_IFMT) == (before.st_mode & S_IFMT)) return YES;
+    *changed = YES;
+    int back = renameatx_np(to, newName, from, name, RENAME_EXCL);
+    hd_log(@"rename/move: %@ was replaced during the operation; %@", sourcePath,
+           back == 0 ? @"put back" : [@"could not put it back: " stringByAppendingString:hd_errno(errno)]);
+    errno = EAGAIN;
+    return NO;
+}
+
+BOOL hd_rename_expecting(NSString *path, NSString *newName, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
+{
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path)) || newName.length == 0 || [newName containsString:@"/"] ||
+        [newName isEqualToString:@"."] || [newName isEqualToString:@".."] || [newName rangeOfString:@"\0"].location != NSNotFound) {
+        if (errorText) *errorText = HDLocalized(@"Invalid name");
+        return NO;
+    }
+    if (hd_is_backup_storage_path(path) ||
+        hd_is_backup_storage_path([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:newName])) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be renamed through the file browser.");
+        return NO;
+    }
+    if (hd_is_protected_folder(path) || hd_holds_backup_storage(path)) {
+        if (errorText) *errorText = HDLocalized(@"This folder can't be moved or renamed: it holds an app's or the system's data.");
+        return NO;
+    }
+    // As for a new file: a -wal or -journal appearing next to a database
+    // another app has open would be read as part of it.
+    if (hd_sqlite_is_companion(newName) && ![newName isEqualToString:path.lastPathComponent]) {
+        NSString *refusal = hd_sqlite_family_refusal([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:newName]);
+        if (refusal) { if (errorText) *errorText = refusal; return NO; }
+    }
+    // As for delete and write: renaming one file of a database another app
+    // has open leaves its committed -wal rows behind.
+    NSString *sourceRefusal = hd_sqlite_family_refusal(path) ?: hd_sqlite_family_pending_refusal(path);
+    if (sourceRefusal) { if (errorText) *errorText = sourceRefusal; return NO; }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    BOOL changed = NO;
+    BOOL ok = hd_rename_checked(parent, path.lastPathComponent.fileSystemRepresentation, parent, newName.fileSystemRepresentation,
+                                path, @[parentPath], identity, @"renameReady", [parentPath stringByAppendingPathComponent:newName], &changed);
+    int err = errno;
+    close(parent);
+    hd_log(@"rename: %@ -> %@: %@", path, newName, ok ? @"OK" : changed ? @"changed since it was selected" : hd_errno(err));
+    if (!ok && changed) return hd_selection_changed(errorText);
+    if (!ok && errorText) *errorText = err == EEXIST ? HDLocalized(@"An item with that name already exists") : hd_errno(err);
+    errno = err;   // callers retry another name on EEXIST
+    return ok;
+}
+
+BOOL hd_rename(NSString *path, NSString *newName, NSString **errorText)
+{
+    return hd_rename_expecting(path, newName, nil, errorText);
+}
+
+BOOL hd_chmod_expecting(NSString *path, mode_t mode, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
+{
+    NSString *name = path.lastPathComponent;
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(path)) || !name.length || [name isEqualToString:@"/"] || (mode & ~(mode_t)0777)) {
+        if (errorText) *errorText = HDLocalized(@"Invalid path");
+        return NO;
+    }
+    if (hd_is_backup_storage_path(path)) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be changed through the file browser.");
+        return NO;
+    }
+    // Locking a container root (or a folder above one) would lock its app out.
+    if (hd_is_protected_folder(path) || hd_holds_backup_storage(path)) {
+        if (errorText) *errorText = HDLocalized(@"This folder's permissions can't be changed: it holds an app's or the system's data.");
+        return NO;
+    }
+    NSString *parentPath = path.stringByDeletingLastPathComponent;
+    int parent = hd_open_directory_flags(parentPath, O_SEARCH);
+    if (parent < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    const char *leaf = name.fileSystemRepresentation;
+    struct stat before, after;
+    int rc = fstatat(parent, leaf, &before, AT_SYMLINK_NOFOLLOW);
+    if (rc != 0 && hd_is_denied(errno)) {
+        hd_grant(parentPath);
+        rc = fstatat(parent, leaf, &before, AT_SYMLINK_NOFOLLOW);
+    }
+    if (rc != 0) {
+        int err = errno;
+        close(parent);
+        if (errorText) *errorText = hd_errno(err);
+        return NO;
+    }
+    if (!hd_identity_matches(identity, &before)) {
+        close(parent);
+        hd_log(@"chmod: %@: changed since it was selected", path);
+        return hd_selection_changed(errorText);
+    }
+    // Links have no permissions of their own on iOS; special files are left alone.
+    if (!S_ISREG(before.st_mode) && !S_ISDIR(before.st_mode)) {
+        close(parent);
+        if (errorText) *errorText = HDLocalized(@"Only the permissions of files and folders can be changed.");
+        return NO;
+    }
+    // setuid, setgid and sticky stay as they are.
+    mode_t wanted = (before.st_mode & 07000) | mode;
+    rc = fchmodat(parent, leaf, wanted, AT_SYMLINK_NOFOLLOW);
+    if (rc != 0 && hd_is_denied(errno)) {
+        hd_grant(parentPath);
+        hd_grant(path);
+        rc = fchmodat(parent, leaf, wanted, AT_SYMLINK_NOFOLLOW);
+    }
+    int err = errno;
+    BOOL ok = rc == 0;
+    if (ok && (fstatat(parent, leaf, &after, AT_SYMLINK_NOFOLLOW) != 0 || !HDSameObject(&before, &after) ||
+               (after.st_mode & 07777) != wanted)) {
+        ok = NO;
+        err = EAGAIN;
+    }
+    close(parent);
+    hd_log(@"chmod: %@ %03o -> %03o: %@", path, (unsigned)(before.st_mode & 0777), (unsigned)mode,
+           ok ? @"OK" : hd_errno(err));
+    if (!ok && errorText) *errorText = err == EAGAIN ? HDLocalized(@"The item changed while its permissions were being changed.")
+                                                     : hd_errno(err);
+    errno = err;
+    return ok;
+}
+
+static BOOL hd_move_impl(NSString *path, NSString *destDir, NSDictionary<NSString *, NSNumber *> *identity,
+                         BOOL wholeSet, NSString **errorText);
+
+BOOL hd_move_expecting(NSString *path, NSString *destDir, NSDictionary<NSString *, NSNumber *> *identity, NSString **errorText)
+{
+    return hd_move_impl(path, destDir, identity, NO, errorText);
+}
+
+BOOL hd_move_set_member_expecting(NSString *path, NSString *destDir, NSDictionary<NSString *, NSNumber *> *identity,
+                                  NSString **errorText)
+{
+    return hd_move_impl(path, destDir, identity, YES, errorText);
+}
+
+static BOOL hd_move_impl(NSString *path, NSString *destDir, NSDictionary<NSString *, NSNumber *> *identity,
+                         BOOL wholeSet, NSString **errorText)
+{
+    NSString *source = HDCanonicalVarPath(path), *target = HDCanonicalVarPath(destDir);
+    NSString *name = source.lastPathComponent;
+    if (!HDAbsolutePathGrammar(source) || !HDAbsolutePathGrammar(target) || !name.length) {
+        if (errorText) *errorText = HDLocalized(@"Invalid path");
+        return NO;
+    }
+    NSString *sourceParent = source.stringByDeletingLastPathComponent;
+    if ([sourceParent isEqualToString:target]) {
+        if (errorText) *errorText = HDLocalized(@"It is already in this folder");
+        return NO;
+    }
+    if ([target isEqualToString:source] || [target hasPrefix:[source stringByAppendingString:@"/"]]) {
+        if (errorText) *errorText = HDLocalized(@"A folder can't be moved into itself");
+        return NO;
+    }
+    if (hd_is_backup_storage_path(source) || hd_is_backup_storage_path([target stringByAppendingPathComponent:name])) {
+        if (errorText) *errorText = HDLocalized(@"Backup storage cannot be changed through the file browser.");
+        return NO;
+    }
+    if (hd_is_protected_folder(source) || hd_holds_backup_storage(source)) {
+        if (errorText) *errorText = HDLocalized(@"This folder can't be moved or renamed: it holds an app's or the system's data.");
+        return NO;
+    }
+    if (hd_sqlite_is_companion(name)) {
+        NSString *refusal = hd_sqlite_family_refusal([target stringByAppendingPathComponent:name]);
+        if (refusal) { if (errorText) *errorText = refusal; return NO; }
+    }
+    // As for delete and write: moving one file of a database another app has
+    // open leaves its committed -wal rows behind.
+    NSString *sourceRefusal = hd_sqlite_family_refusal(source) ?: (wholeSet ? nil : hd_sqlite_family_pending_refusal(source));
+    if (sourceRefusal) { if (errorText) *errorText = sourceRefusal; return NO; }
+    int from = hd_open_directory_flags(sourceParent, O_SEARCH);
+    if (from < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    int to = hd_open_directory_flags(target, O_SEARCH);
+    if (to < 0) { if (errorText) *errorText = hd_errno(errno); close(from); return NO; }
+    const char *n = name.fileSystemRepresentation;
+    BOOL changed = NO;
+    BOOL ok = hd_rename_checked(from, n, to, n, source, @[sourceParent, target, source], identity, @"moveReady", source, &changed);
+    int err = errno;
+    if (ok) { fsync(to); fsync(from); }
+    close(from);
+    close(to);
+    hd_log(@"move: %@ -> %@: %@", path, destDir, ok ? @"OK" : changed ? @"changed since it was selected" : hd_errno(err));
+    if (!ok && changed) return hd_selection_changed(errorText);
+    if (!ok && errorText) {
+        *errorText = err == EEXIST ? HDLocalizedFormat(@"An item named \"%@\" is already there", name)
+                   : err == EXDEV ? HDLocalized(@"Items can't be moved to another volume")
+                   : hd_errno(err);
+    }
+    return ok;
+}
+
+BOOL hd_move(NSString *path, NSString *destDir, NSString **errorText)
+{
+    return hd_move_expecting(path, destDir, nil, errorText);
+}
+
+int hd_open_for_reading(NSString *path)
+{
+    return hd_open(path, O_RDONLY, 0);
+}
+
+// fsgetpath: resolve a filesystem object id to a path. Not in the public SDK.
+extern ssize_t fsgetpath(char *buf, size_t buflen, fsid_t *fsid, uint64_t objid);
+
+// Highest object id in use on the volume, roughly: APFS hands out ids in
+// increasing order, so a file created now gets one of the newest. Containers
+// of apps installed long after setup sit far above the ids of Apple's own
+// apps; a fixed limit misses them on a well-used device.
+static const int64_t kHDInodeMargin = 100000;
+
+static int64_t hd_volume_max_inode(fsid_t fsid, int64_t *probeInode)
+{
+    if (probeInode) *probeInode = 0;
+#ifdef HD_ACCESS_TESTING
+    if (hd_test_volume_limit >= 0) return hd_test_volume_limit;
+#endif
+    NSArray<NSString *> *directories = @[
+        NSTemporaryDirectory() ?: @"",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"],
+        [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject] ?: @"",
+    ];
+    for (NSString *directory in directories) {
+        if (!directory.length) continue;
+        NSString *probe = [directory stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"wq-inode-%u", arc4random()]];
+        int fd = open(probe.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0) {
+            hd_log(@"inode probe: cannot create %@ (%@)", probe, hd_errno(errno));
+            continue;
+        }
+        struct stat st = {0};
+        struct statfs sfs = {0};
+        BOOL ok = fstat(fd, &st) == 0 && fstatfs(fd, &sfs) == 0;
+        int err = errno;
+        close(fd);
+        unlink(probe.fileSystemRepresentation);
+        if (!ok) {
+            hd_log(@"inode probe: cannot inspect %@ (%@)", probe, hd_errno(err));
+            continue;
+        }
+        if (memcmp(&sfs.f_fsid, &fsid, sizeof(fsid)) != 0) {
+            hd_log(@"inode probe: %@ is on a different volume", probe);
+            continue;
+        }
+        if ((uint64_t)st.st_ino > (uint64_t)INT64_MAX - (uint64_t)kHDInodeMargin) return 0;
+        if (probeInode) *probeInode = (int64_t)st.st_ino;
+        return (int64_t)st.st_ino + kHDInodeMargin;
+    }
+    return 0;
+}
+
+// A shared index may serve several screens/tasks. Park it only when the last
+// waiter leaves; pausing one task must not pause another task's index lookup.
+// With no demand the worker checkpoints and exits, releasing the global scan
+// gate; the next caller resumes from disk rather than holding that gate idle.
+@interface HDScanDemand : NSObject
+- (BOOL)join;
+- (void)leave;
+- (void)abandon;
+- (BOOL)wait:(HDScanCancellation *)cancellation;
+@end
+@implementation HDScanDemand {
+    NSCondition *_condition;
+    NSUInteger _waiters;
+    BOOL _abandoned, _started, _stopped;
+}
+- (instancetype)init { if ((self = [super init])) _condition = [NSCondition new]; return self; }
+- (BOOL)join
+{
+    [_condition lock];
+    BOOL joined = !_stopped;
+    if (joined) { _waiters++; _started = YES; [_condition broadcast]; }
+    [_condition unlock];
+    return joined;
+}
+- (void)leave
+{
+    [_condition lock];
+    if (_waiters) _waiters--;
+    if (!_waiters) _stopped = YES;
+    [_condition broadcast];
+    [_condition unlock];
+}
+- (void)abandon { [_condition lock]; _abandoned = YES; [_condition broadcast]; [_condition unlock]; }
+- (BOOL)wait:(HDScanCancellation *)cancellation
+{
+    [_condition lock];
+    while (!_started && !_abandoned && !cancellation.isCancelled)
+        [_condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    BOOL proceed = _waiters > 0 && !cancellation.isCancelled;
+    [_condition unlock];
+    return proceed;
+}
+@end
+
+// The user stopped a full scan: the next one starts over (and asks first).
+static void hd_scan_checkpoint_remove(NSArray<NSString *> *bases)
+{
+    HDScanJournalRemove([@"inodes:" stringByAppendingString:[bases componentsJoinedByString:@"\n"]]);
+}
+
+static NSDictionary *hd_scan_checkpoint_load(fsid_t fsid, int64_t firstId, int64_t lastId, NSArray<NSString *> *bases)
+{
+    NSDictionary *checkpoint = HDScanJournalLoad([@"inodes:" stringByAppendingString:[bases componentsJoinedByString:@"\n"]]);
+    NSArray *seed = checkpoint[@"found"];
+    BOOL resume = [checkpoint[@"fsid"] isEqual:@[@(fsid.val[0]), @(fsid.val[1])]] &&
+        [checkpoint[@"first"] isEqual:@(firstId)] &&
+        [checkpoint[@"last"] isKindOfClass:NSNumber.class] && [checkpoint[@"next"] isKindOfClass:NSNumber.class] &&
+        [checkpoint[@"at"] isKindOfClass:NSDate.class] &&
+        -[checkpoint[@"at"] timeIntervalSinceNow] >= 0 && -[checkpoint[@"at"] timeIntervalSinceNow] < 7 * 86400 &&
+        [checkpoint[@"last"] longLongValue] <= lastId &&
+        [checkpoint[@"next"] longLongValue] >= firstId &&
+        [checkpoint[@"next"] longLongValue] <= [checkpoint[@"last"] longLongValue] + 1 &&
+        [seed isKindOfClass:NSArray.class] && seed.count == MIN(bases.count, (NSUInteger)8);
+    for (id entries in resume ? seed : @[]) if (![entries isKindOfClass:NSDictionary.class]) resume = NO;
+    return resume ? checkpoint : nil;
+}
+
+// Scans object ids first...last once and collects the direct children of every
+// base in `bases` (each a /private/var/... path), as path -> object id. Uses at
+// most 4 worker threads (half the cores) at `qos`: a full scan of a well-used
+// device is millions of ids, and running it on every core made phones hot.
+// progress gets the ids done, the range size and the hits per base. Returns
+// one dictionary per base, or nil when cancelled.
+typedef void (^HDScanProgress)(int64_t done, int64_t total, const NSUInteger *counts);
+// Inode checkpoints are written at most this often (every chunk in the
+// recovery tests, which kill the process right after one).
+#ifdef HD_ACCESS_TESTING
+static const NSTimeInterval kHDCheckpointInterval = 0;
+#else
+static const NSTimeInterval kHDCheckpointInterval = 20.0;
+#endif
+static NSArray<NSMutableDictionary<NSString *, NSNumber *> *> *hd_scan_children(fsid_t fsid, int64_t firstId, int64_t lastId,
+                                                                               NSArray<NSString *> *bases,
+                                                                               HDScanCancellation *cancellation,
+                                                                               qos_class_t qos, BOOL allCores,
+                                                                               HDScanProgress progress, HDScanDemand *demand)
+{
+    NSUInteger baseCount = MIN(bases.count, (NSUInteger)8);
+    int64_t requestedFirst = MAX((int64_t)1, firstId);
+    NSString *journalKey = [@"inodes:" stringByAppendingString:[bases componentsJoinedByString:@"\n"]];
+    NSDictionary *checkpoint = hd_scan_checkpoint_load(fsid, requestedFirst, lastId, bases);
+    NSArray *seed = checkpoint[@"found"];
+    BOOL resume = checkpoint != nil;
+    if (resume) {
+        firstId = [checkpoint[@"next"] longLongValue];
+        hd_log(@"scan: resuming saved inode range at %lld", (long long)firstId);
+    }
+    // Heap tables: blocks can't capture C arrays.
+    char **prefixes = calloc(8, sizeof(char *));
+    size_t *prefixLens = calloc(8, sizeof(size_t));
+    NSUInteger *counts = calloc(8, sizeof(NSUInteger));
+    if (!prefixes || !prefixLens || !counts) { free(prefixes); free(prefixLens); free(counts); return nil; }
+    NSMutableArray<NSMutableDictionary<NSString *, NSNumber *> *> *found = [NSMutableArray new];
+    for (NSUInteger i = 0; i < baseCount; i++) {
+        prefixes[i] = strdup(bases[i].fileSystemRepresentation);
+        prefixLens[i] = strlen(prefixes[i]);
+        NSMutableDictionary *verified = [NSMutableDictionary new];
+        for (id path in resume ? seed[i] : @{}) {
+            id inode = seed[i][path];
+            if (![inode isKindOfClass:NSNumber.class]) continue;
+            char current[1200];
+            fsid_t volume = fsid;
+            if (fsgetpath(current, sizeof(current), &volume, [inode unsignedLongLongValue]) <= 0) continue;
+            NSString *resolved = [NSString stringWithUTF8String:current];
+            if ([resolved.stringByDeletingLastPathComponent isEqual:bases[i]]) verified[resolved] = inode;
+        }
+        [found addObject:verified];
+    }
+    if (firstId < 1) firstId = 1;
+    int64_t total = lastId >= firstId ? lastId - firstId + 1 : 0;
+    NSLock *lock = [NSLock new];
+    const int64_t chunk = 32768;
+    int64_t chunks = (total + chunk - 1) / chunk;
+    __block int64_t nextChunk = 0, done = 0, frontier = 0;
+    NSMutableIndexSet *completed = [NSMutableIndexSet new];
+    // Save out-of-order ranges too: a slow early chunk must not force later,
+    // already committed chunks to run again after a restart.
+    for (id range in resume && [checkpoint[@"ranges"] isKindOfClass:NSArray.class] ? checkpoint[@"ranges"] : @[]) {
+        if (![range isKindOfClass:NSArray.class] || [range count] != 2 ||
+            ![range[0] isKindOfClass:NSNumber.class] || ![range[1] isKindOfClass:NSNumber.class]) continue;
+        int64_t start = [range[0] longLongValue], end = [range[1] longLongValue];
+        if (start >= firstId && end >= start && end <= [checkpoint[@"last"] longLongValue])
+            [completed addIndexesInRange:NSMakeRange((NSUInteger)start, (NSUInteger)(end - start + 1))];
+    }
+    done = (int64_t)completed.count;
+    // Checkpoints: a snapshot is taken under `lock` (cheap copies), written
+    // outside it every 20 s, and never older over newer. Writing the whole
+    // found set every second stalled every worker and wrote hundreds of MB
+    // over a long scan (iOS kills apps for heavy disk writes).
+    __block NSTimeInterval savedAt = NSDate.date.timeIntervalSinceReferenceDate;
+    __block uint64_t snapshotSeq = 0, writtenSeq = 0;
+    NSLock *writeLock = [NSLock new];
+    NSDictionary *(^snapshotCheckpoint)(void) = ^NSDictionary *{   // caller holds lock
+        NSMutableArray *ranges = [NSMutableArray new];
+        [completed enumerateRangesUsingBlock:^(NSRange range, BOOL *__unused stop) {
+            [ranges addObject:@[@(range.location), @(NSMaxRange(range) - 1)]];
+        }];
+        NSMutableArray *foundCopy = [NSMutableArray arrayWithCapacity:found.count];
+        for (NSDictionary *hits in found) [foundCopy addObject:[hits copy]];
+        snapshotSeq++;
+        return @{@"seq": @(snapshotSeq), @"state": @{@"fsid": @[@(fsid.val[0]), @(fsid.val[1])], @"first": @(requestedFirst),
+            @"last": @(lastId), @"next": @(MIN(firstId + frontier * chunk, lastId + 1)),
+            @"found": foundCopy, @"ranges": ranges, @"at": NSDate.date}};
+    };
+    void (^writeCheckpoint)(NSDictionary *) = ^(NSDictionary *snapshot) {
+        uint64_t seq = [snapshot[@"seq"] unsignedLongLongValue];
+        [writeLock lock];
+        if (seq > writtenSeq) {
+            if (!HDScanJournalSave(journalKey, snapshot[@"state"])) hd_log(@"scan: checkpoint write failed; continuing in memory");
+            writtenSeq = seq;
+        }
+        [writeLock unlock];
+    };
+    NSUInteger cores = NSProcessInfo.processInfo.activeProcessorCount;
+    // A full scan the user agreed to wait for uses all but two cores; the
+    // short incremental scans stay at half the cores.
+    size_t workers = allCores ? (size_t)MAX((NSUInteger)2, MIN((NSUInteger)8, cores > 2 ? cores - 2 : 1))
+                              : (size_t)MAX((NSUInteger)1, MIN((NSUInteger)4, cores / 2));
+    __block _Atomic BOOL abandoned = NO;
+    dispatch_apply(workers, dispatch_get_global_queue(qos, 0), ^(size_t __unused w) {
+        fsid_t id = fsid;
+        char buf[1200];
+        for (;;) {
+            if (!hd_scan_wait(cancellation)) return;
+            if (demand && ![demand wait:cancellation]) { atomic_store(&abandoned, YES); return; }
+            [lock lock];
+            int64_t c = nextChunk++;
+            if (c >= chunks) { [lock unlock]; return; }
+            int64_t first = firstId + c * chunk, last = MIN(first + chunk - 1, lastId);
+            BOOL alreadyDone = c < frontier || [completed containsIndexesInRange:NSMakeRange((NSUInteger)first, (NSUInteger)(last - first + 1))];
+            [lock unlock];
+            if (alreadyDone) continue;
+            NSMutableDictionary *local[8] = {nil};
+            for (int64_t ino = first; ino <= last; ino++) {
+                if ((ino & 127) == 0 && cancellation.isCancelled) return;
+                ssize_t n = fsgetpath(buf, sizeof(buf), &id, (uint64_t)ino);
+                if (n <= 0) continue;
+                // fsgetpath returns /private/var/...; bases are normalized the same way.
+                for (NSUInteger i = 0; i < baseCount; i++) {
+                    if (strncmp(buf, prefixes[i], prefixLens[i]) == 0 && buf[prefixLens[i]] == '/' &&
+                        strchr(buf + prefixLens[i] + 1, '/') == NULL) {
+                        if (!local[i]) local[i] = [NSMutableDictionary new];
+                        local[i][[NSString stringWithUTF8String:buf]] = @(ino);
+                        break;
+                    }
+                }
+            }
+            NSUInteger snapshot[8] = {0};
+            [lock lock];
+            for (NSUInteger i = 0; i < baseCount; i++) {
+                if (local[i]) [found[i] addEntriesFromDictionary:local[i]];
+                snapshot[i] = counts[i] = found[i].count;
+            }
+            NSRange finishedRange = NSMakeRange((NSUInteger)first, (NSUInteger)(last - first + 1));
+            done += last - first + 1 - (int64_t)[completed countOfIndexesInRange:finishedRange];
+            [completed addIndexesInRange:finishedRange];
+            while (frontier < chunks) {
+                int64_t start = firstId + frontier * chunk, end = MIN(start + chunk - 1, lastId);
+                NSRange prefix = NSMakeRange((NSUInteger)start, (NSUInteger)(end - start + 1));
+                if (![completed containsIndexesInRange:prefix]) break;
+                [completed removeIndexesInRange:prefix];
+                frontier++;
+            }
+            NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+            NSDictionary *checkpointState = nil;
+            if (now - savedAt >= kHDCheckpointInterval) { checkpointState = snapshotCheckpoint(); savedAt = now; }
+            int64_t nowDone = done + firstId - requestedFirst;
+            [lock unlock];
+            if (checkpointState) writeCheckpoint(checkpointState);
+            if (progress && !cancellation.isCancelled) progress(nowDone, lastId - requestedFirst + 1, snapshot);
+        }
+    });
+    for (NSUInteger i = 0; i < baseCount; i++) free(prefixes[i]);
+    free(prefixes);
+    free(prefixLens);
+    free(counts);
+    // Interrupted: save both the contiguous frontier and completed ranges
+    // beyond a hole. Finished: the checkpoint has done its job; a kept one
+    // would turn the next forced full scan into a silent resume.
+    if (cancellation.isCancelled || atomic_load(&abandoned)) {
+        [lock lock];
+        NSDictionary *snapshot = snapshotCheckpoint();
+        [lock unlock];
+        writeCheckpoint(snapshot);
+        return nil;
+    }
+    HDScanJournalRemove(journalKey);
+    return found;
+}
+
+static NSArray<NSString *> *hd_sorted_paths(NSDictionary<NSString *, NSNumber *> *hits)
+{
+    return [hits.allKeys sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static void hd_check_scan_completion(fsid_t fsid, int64_t probeInode, NSString *what)
+{
+    if (probeInode <= 0) return;
+    int64_t afterProbe = 0;
+    if (hd_volume_max_inode(fsid, &afterProbe) <= 0 || afterProbe <= 0) {
+        // A completion probe failure must not turn a usable partial list
+        // into "no apps at all". The initial bound still found what it
+        // scanned; callers can refresh later.
+        hd_log(@"enumerate %@: completion probe unavailable; returning the scanned subset", what);
+    } else if (afterProbe > probeInode + kHDInodeMargin) {
+        hd_log(@"enumerate %@: inode IDs advanced beyond the scanned bound; the list may be incomplete until refreshed", what);
+    }
+}
+
+// The three container parents that can only be listed by scanning. One scan
+// collects all three and is reused for a while: the Cache Cleaner alone used to
+// scan the whole id range three times (apps, extensions, and the daemon scan
+// that finds the app name database).
+static NSArray<NSString *> *hd_shared_scan_roots(void)
+{
+    return @[ @"/private/var/mobile/Containers/Data/Application",
+              @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+              @"/private/var/mobile/Containers/Data/InternalDaemon" ];
+}
+
+#pragma mark - Persistent container scan
+//
+// APFS hands out object ids in increasing order and never reuses them, so a
+// container created after a scan has an id above that scan's probe id. The
+// result is kept on disk with the probe id: the next scan only checks the
+// ids created since, and confirms each remembered container by resolving
+// its id again (gone or moved containers are dropped). A full scan still
+// runs once a week, or when the volume or its ids don't match.
+
+static const NSTimeInterval kHDFullScanInterval = 7 * 24 * 3600;
+static const NSInteger kHDScanCacheVersion = 1;
+
+static NSString *hd_scan_cache_path(void)
+{
+#ifdef HD_ACCESS_TESTING
+    return nil;
+#else
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    return dir.length ? [dir stringByAppendingPathComponent:@"wq-container-scan.plist"] : nil;
+#endif
+}
+
+static NSDictionary *hd_scan_cache_load(fsid_t fsid, int64_t probeInode, NSTimeInterval now, NSString **whyFull)
+{
+    NSString *path = hd_scan_cache_path();
+    if (!path) return nil;
+    NSDictionary *cache = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![cache isKindOfClass:NSDictionary.class]) { *whyFull = @"no saved scan"; return nil; }
+    NSNumber *version = cache[@"version"], *f0 = cache[@"fsid0"], *f1 = cache[@"fsid1"], *probe = cache[@"probe"], *fullAt = cache[@"fullAt"];
+    NSDictionary *roots = cache[@"roots"];
+    for (id value in @[version ?: NSNull.null, f0 ?: NSNull.null, f1 ?: NSNull.null, probe ?: NSNull.null, fullAt ?: NSNull.null])
+        if (![value isKindOfClass:NSNumber.class]) { *whyFull = @"saved scan unreadable"; return nil; }
+    if (version.integerValue != kHDScanCacheVersion || ![roots isKindOfClass:NSDictionary.class]) { *whyFull = @"saved scan unreadable"; return nil; }
+    if (f0.intValue != fsid.val[0] || f1.intValue != fsid.val[1]) { *whyFull = @"different volume"; return nil; }
+    if (probe.longLongValue <= 0 || probe.longLongValue > probeInode) { *whyFull = @"volume ids were reset"; return nil; }
+    NSTimeInterval age = now - fullAt.doubleValue;
+    if (age < 0 || age >= kHDFullScanInterval) { *whyFull = @"weekly full scan"; return nil; }
+    for (NSString *root in hd_shared_scan_roots())
+        if (![roots[root] isKindOfClass:NSDictionary.class]) { *whyFull = @"saved scan unreadable"; return nil; }
+    return cache;
+}
+
+static void hd_scan_cache_save(fsid_t fsid, int64_t probeInode, NSTimeInterval fullAt, NSDictionary *roots)
+{
+    NSString *path = hd_scan_cache_path();
+    if (!path) return;
+    NSDictionary *cache = @{ @"version": @(kHDScanCacheVersion), @"fsid0": @(fsid.val[0]), @"fsid1": @(fsid.val[1]),
+                             @"probe": @(probeInode), @"fullAt": @(fullAt), @"roots": roots };
+    if (![cache writeToFile:path atomically:YES]) hd_log(@"scan: cannot save the container list to %@", path);
+}
+
+// Drops remembered containers whose id no longer resolves to the same path.
+static NSMutableDictionary<NSString *, NSNumber *> *hd_scan_verify(fsid_t fsid, NSDictionary *remembered, NSUInteger *dropped)
+{
+    NSMutableDictionary *kept = [NSMutableDictionary new];
+    char buf[1200];
+    for (NSString *path in remembered) {
+        NSNumber *ino = remembered[path];
+        if (![path isKindOfClass:NSString.class] || ![ino isKindOfClass:NSNumber.class]) { (*dropped)++; continue; }
+        fsid_t id = fsid;
+        ssize_t n = fsgetpath(buf, sizeof(buf), &id, ino.unsignedLongLongValue);
+        if (n > 0 && strcmp(buf, path.fileSystemRepresentation) == 0) kept[path] = ino;
+        else (*dropped)++;
+    }
+    return kept;
+}
+
+// One shared scan runs at a time, detached from the screen that started it:
+// leaving the screen no longer throws the work away. Waiters stop waiting when
+// cancelled; the scan finishes and is reused by the next caller.
+static const NSTimeInterval kHDSharedScanTTL = 600;
+static NSObject *gSharedScanGuard;
+static void (^gScanProgress)(int64_t, int64_t, NSUInteger);
+static NSUInteger gScanProgressIndex;
+static id gScanProgressOwner;
+
+static void hd_shared_scan_setup(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gSharedScanGuard = [NSObject new]; });
+}
+
+static void hd_scan_slots_clear(void);
+static void hd_label_caches_invalidate(void);
+
+void hd_enumerate_invalidate(void)
+{
+    hd_shared_scan_setup();
+    @synchronized (gSharedScanGuard) { hd_scan_slots_clear(); }
+    hd_label_caches_invalidate();
+    // A refresh also retries the background LaunchServices database search.
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"HDLaunchServicesDiscoveryMissedAt"];
+}
+
+
+// The first few path components, with UUIDs collapsed, so the Log shows which
+// areas are visible without listing individual files.
+static NSString *hd_sample_area(NSString *path)
+{
+    NSArray<NSString *> *parts = path.pathComponents;
+    NSMutableArray *kept = [NSMutableArray new];
+    for (NSString *part in parts) {
+        if (kept.count >= 7) break;
+        BOOL uuid = part.length == 36 && [[NSUUID alloc] initWithUUIDString:part] != nil;
+        [kept addObject:uuid ? @"*" : part];
+        if (uuid && kept.count >= 6) break;
+    }
+    return [NSString pathWithComponents:kept];
+}
+
+// LaunchServices API: each app's and plug-in's data container, where the
+// system lets this app ask (it refuses on iOS 27).
+// Path -> bundle id caches (this API's and the container manager's) are tied
+// to the folder object they were made for: each entry keeps the (device,
+// inode) seen when it was recorded, or on its first use when the folder
+// couldn't be checked then, and a folder with another identity doesn't get
+// the cached id. An explicit refresh drops both caches.
+static NSDictionary<NSString *, NSString *> *gLSAPILabels;
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *gLSAPIIdentities;
+static _Atomic NSUInteger gHDLabelGeneration;
+
+typedef NS_ENUM(int, HDLabelIdentity) { HDLabelIdentityUnknown, HDLabelIdentityKnown, HDLabelIdentityGone };
+
+static HDLabelIdentity hd_label_identity(NSString *path, NSArray<NSNumber *> **identity)
+{
+    *identity = nil;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return errno == ENOENT ? HDLabelIdentityGone : HDLabelIdentityUnknown;
+    if (!S_ISDIR(st.st_mode)) return HDLabelIdentityGone;
+    *identity = @[@((uint64_t)st.st_dev), @((uint64_t)st.st_ino)];
+    return HDLabelIdentityKnown;
+}
+
+// Whether a cached id for key may be used for the folder as it is now.
+// Caller holds the lock of identities.
+static BOOL hd_label_identity_matches(NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *identities, NSString *key,
+                                      HDLabelIdentity state, NSArray<NSNumber *> *current)
+{
+    if (state == HDLabelIdentityGone) return NO;
+    if (state == HDLabelIdentityUnknown) return YES;   // can't be checked: as before
+    NSArray *recorded = identities[key];
+    if (!recorded) { identities[key] = current; return YES; }
+    return [recorded isEqualToArray:current];
+}
+
+static void hd_label_caches_invalidate(void)
+{
+    @synchronized (hd_api_labels_lock()) { gLSAPILabels = nil; gLSAPIIdentities = nil; }
+    atomic_fetch_add(&gHDLabelGeneration, 1);
+}
+
+static NSDictionary<NSString *, NSArray<NSString *> *> *hd_lsapi_list_containers(NSArray<NSString *> *roots, NSString **summary)
+{
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defaultSel = NSSelectorFromString(@"defaultWorkspace");
+    SEL appsSel = NSSelectorFromString(@"allInstalledApplications");
+    if (!workspaceClass || ![workspaceClass respondsToSelector:defaultSel]) { *summary = @"LaunchServices API: unavailable"; return nil; }
+    NSMutableDictionary<NSString *, NSString *> *labels = [NSMutableDictionary new];
+    NSUInteger proxies = 0, plugins = 0;
+    @try {
+        id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+        id workspace = send(workspaceClass, defaultSel);
+        if (![workspace respondsToSelector:appsSel]) { *summary = @"LaunchServices API: no application list"; return nil; }
+        NSArray *apps = send(workspace, appsSel);
+        SEL containerSel = NSSelectorFromString(@"dataContainerURL"), idSel = NSSelectorFromString(@"bundleIdentifier");
+        SEL pluginsSel = NSSelectorFromString(@"plugInKitPlugins");
+        void (^add)(id) = ^(id proxy) {
+            if (![proxy respondsToSelector:containerSel] || ![proxy respondsToSelector:idSel]) return;
+            NSURL *url = send(proxy, containerSel);
+            NSString *bid = send(proxy, idSel);
+            if (![url isKindOfClass:NSURL.class] || ![bid isKindOfClass:NSString.class] || !url.path.length || !bid.length) return;
+            NSString *path = hd_norm(url.path);
+            if (!labels[path]) labels[path] = bid;
+        };
+        for (id app in [apps isKindOfClass:NSArray.class] ? apps : @[]) {
+            proxies++;
+            add(app);
+            NSArray *appPlugins = [app respondsToSelector:pluginsSel] ? send(app, pluginsSel) : nil;
+            for (id plugin in [appPlugins isKindOfClass:NSArray.class] ? appPlugins : @[]) { plugins++; add(plugin); }
+        }
+    } @catch (NSException *exception) {
+        *summary = [NSString stringWithFormat:@"LaunchServices API: %@", exception.reason];
+        return nil;
+    }
+    NSMutableDictionary<NSString *, NSMutableArray *> *found = [NSMutableDictionary new];
+    for (NSString *root in roots) found[root] = [NSMutableArray new];
+    for (NSString *path in labels) [found[path.stringByDeletingLastPathComponent] addObject:path];
+    NSMutableDictionary *result = [NSMutableDictionary new];
+    for (NSString *root in roots) result[root] = [found[root] sortedArrayUsingSelector:@selector(compare:)];
+    *summary = [NSString stringWithFormat:@"LaunchServices API: %lu apps and %lu plug-ins, %lu data containers (%lu apps, %lu extensions)",
+                (unsigned long)proxies, (unsigned long)plugins, (unsigned long)labels.count,
+                (unsigned long)[result[roots[0]] count], (unsigned long)[result[roots[1]] count]];
+    NSMutableDictionary *identities = [NSMutableDictionary new];
+    for (NSString *path in labels) {
+        NSArray<NSNumber *> *identity = nil;
+        if (hd_label_identity(path, &identity) == HDLabelIdentityKnown) identities[path] = identity;
+    }
+    @synchronized (hd_api_labels_lock()) { gLSAPILabels = [labels copy]; gLSAPIIdentities = identities; }
+    return result;
+}
+
+// The container manager can list containers directly (instant, no scan). On
+// releases where it answers this app only with its own containers, the list
+// has no other apps and the fsgetpath scan is used instead. Classes are not
+// relied on: every class is asked and paths are sorted by their parent.
+static NSDictionary<NSString *, NSArray<NSString *> *> *hd_mcm_list_containers(NSArray<NSString *> *roots, NSString **summary)
+{
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *found = [NSMutableDictionary new];
+    for (NSString *root in roots) found[root] = [NSMutableSet new];
+    NSMutableArray *perClass = [NSMutableArray new];
+    void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!mgr) { *summary = @"container manager unavailable"; return nil; }
+    cq_create_fn create = (cq_create_fn)dlsym(mgr, "container_query_create");
+    cq_set_u64_fn setClass = (cq_set_u64_fn)dlsym(mgr, "container_query_set_class");
+    cq_iterate_fn iterate = (cq_iterate_fn)dlsym(mgr, "container_query_iterate_results_sync");
+    cq_free_fn freeQuery = (cq_free_fn)dlsym(mgr, "container_query_free");
+    co_get_path_fn getPath = (co_get_path_fn)dlsym(mgr, "container_object_get_path");
+    if (!create || !setClass || !iterate || !freeQuery || !getPath) {
+        dlclose(mgr);
+        *summary = @"container manager query unavailable";
+        return nil;
+    }
+    for (uint64_t cls = 1; cls <= 14; cls++) {
+        void *query = create();
+        if (!query) continue;
+        __block NSUInteger count = 0;
+        setClass(query, cls);
+        @try {
+            iterate(query, ^bool(void *object) {
+                const char *path = object ? getPath(object) : NULL;
+                if (!path || !path[0]) return true;
+                count++;
+                NSString *norm = hd_norm([NSString stringWithUTF8String:path] ?: @"");
+                NSString *parent = norm.stringByDeletingLastPathComponent;
+                [found[parent] addObject:norm];
+                return true;
+            });
+        } @catch (NSException *exception) {
+            hd_log(@"scan: container manager class %llu: %@", cls, exception.reason);
+        }
+        freeQuery(query);
+        if (count) [perClass addObject:[NSString stringWithFormat:@"%llu:%lu", cls, (unsigned long)count]];
+    }
+    dlclose(mgr);
+    NSMutableDictionary *result = [NSMutableDictionary new];
+    for (NSString *root in roots) result[root] = [found[root].allObjects sortedArrayUsingSelector:@selector(compare:)];
+    *summary = [NSString stringWithFormat:@"container manager: %lu apps, %lu extensions, %lu daemons (by class %@)",
+                (unsigned long)[result[roots[0]] count], (unsigned long)[result[roots[1]] count],
+                (unsigned long)[result[roots[2]] count], perClass.count ? [perClass componentsJoinedByString:@" "] : @"none"];
+    return result;
+}
+
+// Samples ids across the volume. On some releases fsgetpath resolves only the
+// caller's own files; then a full scan takes minutes and finds nothing.
+static BOOL hd_fsgetpath_sees_others(fsid_t fsid, int64_t maxInode, double *idsPerSecond)
+{
+    NSMutableArray<NSString *> *own = [NSMutableArray arrayWithObject:hd_norm(NSHomeDirectory())];
+    NSString *bundle = hd_norm(NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent);
+    if (bundle.length) [own addObject:bundle];
+    NSString *group = hd_app_group();
+    NSString *groupRoot = hd_group_root(group);
+    if (groupRoot.length) [own addObject:hd_norm(groupRoot)];
+    int64_t stride = MAX((int64_t)1, maxInode / 20000);
+    NSUInteger sampled = 0, resolved = 0, foreign = 0;
+    NSCountedSet<NSString *> *areas = [NSCountedSet new];
+    char buf[1200];
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    for (int64_t ino = 1 + (int64_t)arc4random_uniform((uint32_t)MIN(stride, (int64_t)UINT32_MAX)); ino <= maxInode; ino += stride) {
+        sampled++;
+        fsid_t id = fsid;
+        if (fsgetpath(buf, sizeof(buf), &id, (uint64_t)ino) <= 0) continue;
+        resolved++;
+        NSString *path = [NSString stringWithUTF8String:buf];
+        BOOL mine = NO;
+        for (NSString *prefix in own) if ([path hasPrefix:prefix]) { mine = YES; break; }
+        if (!mine) {
+            foreign++;
+            [areas addObject:hd_sample_area(path)];
+        }
+    }
+    hd_log(@"scan: fsgetpath sample: %lu of %lu ids resolve, %lu outside HD Files (ids up to %lld, %.1f s)",
+           (unsigned long)resolved, (unsigned long)sampled, (unsigned long)foreign, (long long)maxInode,
+           CFAbsoluteTimeGetCurrent() - started);
+    if (areas.count) {
+        NSArray *top = [areas.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            NSUInteger ca = [areas countForObject:a], cb = [areas countForObject:b];
+            return ca > cb ? NSOrderedAscending : ca < cb ? NSOrderedDescending : [a compare:b];
+        }];
+        NSMutableArray *parts = [NSMutableArray new];
+        for (NSString *area in [top subarrayWithRange:NSMakeRange(0, MIN(top.count, (NSUInteger)12))])
+            [parts addObject:[NSString stringWithFormat:@"%@ x%lu", area, (unsigned long)[areas countForObject:area]]];
+        hd_log(@"scan: resolvable areas: %@", [parts componentsJoinedByString:@", "]);
+    }
+    double elapsed = CFAbsoluteTimeGetCurrent() - started;
+    if (idsPerSecond) *idsPerSecond = elapsed > 0 ? sampled / elapsed : 0;
+    return foreign > 0;
+}
+
+// Full scans (every file id) take minutes on a well-used device. The UI
+// confirms them first and shows their progress; without a UI hook (or when
+// the app isn't in front) they don't start.
+static BOOL (*gFullScanConfirm)(NSString *what, int64_t ids, double seconds);
+static void (*gFullScanProgress)(int64_t done, int64_t total, BOOL finished);
+static HDScanCancellation *gFullScanStop;
+static _Atomic BOOL gFullScanDeclined;
+
+void hd_set_full_scan_ui(BOOL (*confirm)(NSString *what, int64_t ids, double seconds),
+                         void (*progress)(int64_t done, int64_t total, BOOL finished))
+{
+    gFullScanConfirm = confirm;
+    gFullScanProgress = progress;
+}
+
+void hd_full_scan_stop(void)
+{
+    @synchronized (hd_full_scan_stop_lock()) { [gFullScanStop cancel]; }
+}
+
+BOOL hd_full_scan_was_declined(void)
+{
+    return atomic_load(&gFullScanDeclined);
+}
+
+// Full scans run one at a time (the App Data and Internal Daemons slots can
+// both need one): the stop token, the progress window, its completion and the
+// background task belong to a single scan. A second full scan waits here until
+// the first has ended, and only then asks.
+static dispatch_semaphore_t hd_full_scan_gate(void)
+{
+    static dispatch_semaphore_t gate;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gate = dispatch_semaphore_create(1); });
+    return gate;
+}
+
+// NO when the caller was cancelled while waiting.
+static BOOL hd_full_scan_acquire(NSString *what, HDScanCancellation *caller)
+{
+    dispatch_semaphore_t gate = hd_full_scan_gate();
+    if (dispatch_semaphore_wait(gate, DISPATCH_TIME_NOW) == 0) return YES;
+    hd_log(@"scan: full scan of %@ waits for the running one", what);
+    while (dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+        if (caller.isCancelled) return NO;
+    }
+    return YES;
+}
+
+static void hd_full_scan_release(void)
+{
+    dispatch_semaphore_signal(hd_full_scan_gate());
+}
+
+// Asks before a full scan. Returns the scan's stop token, or nil when the user
+// (or the missing UI) declined. A non-nil token holds the full-scan gate until
+// hd_full_scan_end.
+static HDScanCancellation *hd_full_scan_begin(NSString *what, int64_t ids, double seconds, HDScanCancellation *caller, BOOL resuming)
+{
+    // Without the daemon no container can be opened or named, so a long scan
+    // would only produce a list of unusable folders.
+    NSError *engineError = nil;
+    if (!HDEngineConnect(&engineError)) {
+        atomic_store(&gFullScanDeclined, YES);
+        hd_log(@"scan: engine unavailable (%@); full scan of %@ skipped",
+               engineError.localizedDescription ?: @"no reason given", what);
+        return nil;
+    }
+    if (!hd_full_scan_acquire(what, caller)) return nil;
+    // A resumed scan asks too: the confirmation also opens the scan window,
+    // the only place to Stop it.
+    if (resuming) hd_log(@"scan: a saved full scan of %@ can be resumed", what);
+    if (!gFullScanConfirm || !gFullScanConfirm(what, ids, seconds)) {
+        atomic_store(&gFullScanDeclined, YES);
+        hd_log(@"scan: full scan of %@ not started (%lld ids, about %.0f s)", what, (long long)ids, seconds);
+        hd_full_scan_release();
+        return nil;
+    }
+    atomic_store(&gFullScanDeclined, NO);
+    HDScanCancellation *stop = [HDScanCancellation new];
+    @synchronized (hd_full_scan_stop_lock()) { gFullScanStop = stop; }
+    return stop;
+}
+
+static void hd_full_scan_end(HDScanCancellation *stop)
+{
+    @synchronized (hd_full_scan_stop_lock()) { if (gFullScanStop == stop) gFullScanStop = nil; }
+    // The window's completion is queued before the next scan can ask.
+    if (gFullScanProgress) gFullScanProgress(0, 0, YES);
+    if (stop.isCancelled) hd_log(@"scan: full scan stopped");
+    hd_full_scan_release();
+}
+
+// Rough duration of a full scan from a single-thread sample rate.
+static double hd_full_scan_estimate(int64_t ids, double sampleRate)
+{
+    NSUInteger cores = NSProcessInfo.processInfo.activeProcessorCount;
+    double workers = MAX(2.0, MIN(8.0, cores > 2 ? (double)cores - 2 : 1.0));
+    double rate = (sampleRate > 0 ? sampleRate : 15000.0) * workers * 0.8;
+    return ids / rate;
+}
+
+static NSArray<NSString *> *(*gContainerListProvider)(NSString *storeHint);
+
+void hd_set_container_list_provider(NSArray<NSString *> *(*provider)(NSString *storeHint))
+{
+    gContainerListProvider = provider;
+}
+
+static BOOL hd_is_ls_store_name(const char *path)
+{
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    size_t len = strlen(name);
+    return len > 33 && strncmp(name, "com.apple.LaunchServices-", 25) == 0 && strcmp(name + len - 8, ".csstore") == 0;
+}
+
+// The LaunchServices database is rewritten on every app install or update, so
+// its id is among the newest: scan down from the top and stop at the first.
+static const CFTimeInterval kHDStoreSearchLimit = 20;
+
+static NSString *hd_scan_for_ls_store(fsid_t fsid, int64_t maxInode, qos_class_t qos, HDScanProgress progress, HDScanDemand *demand)
+{
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    const int64_t chunk = 32768;
+    int64_t chunks = (maxInode + chunk - 1) / chunk;
+    __block int64_t nextChunk = 0, done = 0;
+    __block NSString *found = nil;
+    NSLock *lock = [NSLock new];
+    HDScanCancellation *stop = [HDScanCancellation new];
+    NSUInteger cores = NSProcessInfo.processInfo.activeProcessorCount;
+    size_t workers = (size_t)MAX((NSUInteger)1, MIN((NSUInteger)4, cores / 2));
+    dispatch_apply(workers, dispatch_get_global_queue(qos, 0), ^(size_t __unused w) {
+        fsid_t id = fsid;
+        char buf[1200];
+        NSUInteger none[8] = {0};
+        for (;;) {
+            if (!hd_scan_wait(stop) || (demand && ![demand wait:stop])) return;
+            [lock lock];
+            int64_t c = nextChunk++;
+            [lock unlock];
+            if (c >= chunks) return;
+            // Normally found among the newest ids within seconds; past the
+            // limit the full scan is the better way (and asks first).
+            if (CFAbsoluteTimeGetCurrent() - started > kHDStoreSearchLimit) { [stop cancel]; return; }
+            int64_t last = maxInode - c * chunk, first = MAX((int64_t)1, last - chunk + 1);
+            for (int64_t ino = last; ino >= first; ino--) {
+                if ((ino & 127) == 0 && stop.isCancelled) return;
+                if (fsgetpath(buf, sizeof(buf), &id, (uint64_t)ino) <= 0 || !hd_is_ls_store_name(buf)) continue;
+                [lock lock];
+                if (!found) found = [NSString stringWithUTF8String:buf];
+                [lock unlock];
+                [stop cancel];
+                return;
+            }
+            [lock lock];
+            done += last - first + 1;
+            int64_t nowDone = done;
+            [lock unlock];
+            if (progress && !stop.isCancelled) progress(nowDone, maxInode, none);
+        }
+    });
+    return found;
+}
+
+// When the container manager lists the containers, the database search in
+// hd_containers_from_ls_store doesn't run, yet the name loader only reads a
+// remembered database: look for it in the background (the same bounded id
+// search), so app names and labels don't stay missing after a cold start.
+// One search at a time; after a miss, again only after a day or a refresh.
+static NSString *const kHDStoreDiscoveryMissKey = @"HDLaunchServicesDiscoveryMissedAt";
+static _Atomic BOOL gStoreDiscoveryRunning;
+
+static void hd_discover_ls_store_in_background(fsid_t fsid)
+{
+    if (!gContainerListProvider) return;
+    NSDate *missed = [NSUserDefaults.standardUserDefaults objectForKey:kHDStoreDiscoveryMissKey];
+    if ([missed isKindOfClass:NSDate.class] && fabs(missed.timeIntervalSinceNow) < 24 * 60 * 60) return;
+    if (atomic_exchange(&gStoreDiscoveryRunning, YES)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            if (gContainerListProvider(nil).count >= 2) return;   // remembered and readable
+            int64_t probeInode = 0;
+            int64_t maxInode = hd_volume_max_inode(fsid, &probeInode);
+            NSString *store = maxInode > 0 ? hd_scan_for_ls_store(fsid, maxInode, QOS_CLASS_UTILITY, nil, nil) : nil;
+            NSUInteger listed = store ? gContainerListProvider(store).count : 0;
+            if (listed < 2) {
+                [NSUserDefaults.standardUserDefaults setObject:NSDate.date forKey:kHDStoreDiscoveryMissKey];
+                hd_log(@"scan: LaunchServices database for app names %@", store ? @"found but not usable" : @"not found by id");
+            } else {
+                hd_log(@"scan: LaunchServices database for app names found by id (%lu containers)", (unsigned long)listed);
+            }
+        } @finally {
+            atomic_store(&gStoreDiscoveryRunning, NO);
+        }
+    });
+}
+
+// The LaunchServices database keeps containers of earlier installs that no
+// longer exist. Drop those (lstat says ENOENT even without access); keep
+// anything that exists or can't be checked.
+static NSArray<NSString *> *hd_existing_containers(NSArray<NSString *> *paths, NSUInteger *dropped)
+{
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:paths.count];
+    struct stat st;
+    for (NSString *path in paths) {
+        if (lstat(path.fileSystemRepresentation, &st) != 0 && errno == ENOENT) { (*dropped)++; continue; }
+        [kept addObject:path];
+    }
+    return kept;
+}
+
+// The App Data and Extensions lists from the LaunchServices database.
+static NSDictionary<NSString *, NSArray<NSString *> *> *hd_containers_from_ls_store(NSArray<NSString *> *roots, fsid_t fsid,
+                                                                                   qos_class_t qos, HDScanProgress progress, HDScanDemand *demand)
+{
+    if (!gContainerListProvider) return nil;
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    NSArray<NSString *> *paths = gContainerListProvider(nil);
+    NSString *how = @"remembered location";
+    if (paths.count < 2) {
+        int64_t probeInode = 0;
+        int64_t maxInode = hd_volume_max_inode(fsid, &probeInode);
+        if (maxInode <= 0) return nil;
+        NSString *store = hd_scan_for_ls_store(fsid, maxInode, qos, progress, demand);
+        if (!store) {
+            hd_log(@"scan: no LaunchServices database found by id (%.1f s)", CFAbsoluteTimeGetCurrent() - started);
+            return nil;
+        }
+        paths = gContainerListProvider(store);
+        how = [NSString stringWithFormat:@"found by id in %.1f s", CFAbsoluteTimeGetCurrent() - started];
+        if (paths.count < 2) {
+            hd_log(@"scan: the LaunchServices database at %@ couldn't be read or lists no containers", store);
+            return nil;
+        }
+    }
+    NSUInteger stale = 0;
+    NSMutableArray *normalized = [NSMutableArray arrayWithCapacity:paths.count];
+    for (NSString *path in paths) [normalized addObject:hd_norm(path)];
+    paths = hd_existing_containers(normalized, &stale);
+    if (stale) hd_log(@"scan: %lu containers in the LaunchServices database no longer exist (earlier installs); skipped", (unsigned long)stale);
+    NSMutableDictionary<NSString *, NSMutableArray *> *byRoot = [NSMutableDictionary new];
+    for (NSString *root in roots) byRoot[root] = [NSMutableArray new];
+    for (NSString *path in paths) [byRoot[path.stringByDeletingLastPathComponent] addObject:path];
+    if ([byRoot[roots[0]] count] < 2) return nil;
+    NSMutableDictionary *result = [NSMutableDictionary new];
+    for (NSString *root in roots) result[root] = [byRoot[root] sortedArrayUsingSelector:@selector(compare:)];
+    hd_log(@"scan: %lu apps, %lu extensions from the LaunchServices database (%@); daemon containers aren't listed there",
+           (unsigned long)[result[roots[0]] count], (unsigned long)[result[roots[1]] count], how);
+    return result;
+}
+
+
+// inodeOnly: skip the container manager and LaunchServices shortcuts and scan
+// ids (iOS 26 Internal Daemons, which no database lists).
+static NSDictionary<NSString *, NSArray<NSString *> *> *hd_run_shared_scan(fsid_t fsid, qos_class_t qos, BOOL inodeOnly, HDScanDemand *demand)
+{
+    if (demand && ![demand wait:nil]) return nil;
+    NSArray<NSString *> *roots = hd_shared_scan_roots();
+    atomic_store(&gFullScanDeclined, NO);
+    if (inodeOnly) goto inodeScan;
+    {
+    NSString *mcmSummary = nil;
+    NSDictionary<NSString *, NSArray<NSString *> *> *listed = hd_mcm_list_containers(roots, &mcmSummary);
+    hd_log(@"scan: %@", mcmSummary);
+    // Other apps' containers listed: no scan needed. A list with only this
+    // app's own container is not enough.
+    if ([listed[roots[0]] count] > 1) {
+        hd_discover_ls_store_in_background(fsid);
+        return listed;
+    }
+    NSString *lsSummary = nil;
+    NSDictionary<NSString *, NSArray<NSString *> *> *lsListed = hd_lsapi_list_containers(roots, &lsSummary);
+    hd_log(@"scan: %@", lsSummary);
+    if (!hd_system_areas_reachable() && [lsListed[roots[0]] count] > 1) {
+        // The API doesn't list daemon containers; those still need the scan
+        // on releases where it works, so only skip it when apps are covered.
+        NSMutableDictionary *merged = [lsListed mutableCopy];
+        if (![merged[roots[2]] count]) merged[roots[2]] = @[];
+        return merged;
+    }
+    {
+        // A full scan is tens of millions of ids (minutes, up to most of an
+        // hour); the database lists the same app and extension containers.
+        HDScanProgress report = ^(int64_t done, int64_t total, const NSUInteger *__unused counts) {
+            void (^progress)(int64_t, int64_t, NSUInteger) = nil;
+            @synchronized (gSharedScanGuard) { progress = gScanProgress; }
+            if (progress) progress(done, total, 0);
+        };
+        NSDictionary *fromStore = hd_containers_from_ls_store(roots, fsid, qos, report, demand);
+        if (fromStore) return fromStore;
+    }
+    }
+inodeScan:;
+    if (demand && ![demand wait:nil]) return nil;
+    int64_t probeInode = 0;
+    int64_t maxInode = hd_volume_max_inode(fsid, &probeInode);
+    if (maxInode <= 0) {
+        hd_log(@"enumerate containers: dynamic inode limit unavailable; refusing to present a fixed-range partial scan as complete");
+        return nil;
+    }
+    if (maxInode > INT64_MAX - 32768) {
+        hd_log(@"enumerate containers: inode bound is too large to scan safely");
+        return nil;
+    }
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSString *whyFull = nil;
+    NSDictionary *cache = hd_scan_cache_load(fsid, probeInode, now, &whyFull);
+    int64_t firstId = 1;
+    NSTimeInterval fullAt = now;
+    NSUInteger dropped = 0;
+    NSMutableArray<NSMutableDictionary<NSString *, NSNumber *> *> *known = [NSMutableArray new];
+    for (NSString *root in roots) {
+        [known addObject:cache ? hd_scan_verify(fsid, cache[@"roots"][root], &dropped) : [NSMutableDictionary new]];
+    }
+    if (cache) {
+        firstId = [cache[@"probe"] longLongValue] + 1;
+        fullAt = [cache[@"fullAt"] doubleValue];
+    }
+    double sampleRate = 0;
+    // A remembered scan whose app containers all vanished (for example after
+    // an iOS update that stopped fsgetpath resolving other apps' ids) must
+    // not quietly become an empty list: check again whether scanning works.
+    if (cache && ![known[0] count]) {
+        hd_log(@"scan: none of the remembered app containers resolve anymore (%lu dropped); checking whether ids still resolve", (unsigned long)dropped);
+        if (!hd_fsgetpath_sees_others(fsid, maxInode, &sampleRate)) {
+            hd_log(@"scan: on this iOS version fsgetpath only resolves HD Files' own files, so containers can't be found by scanning");
+            return nil;
+        }
+    }
+    if (!cache && !hd_fsgetpath_sees_others(fsid, maxInode, &sampleRate)) {
+        hd_log(@"scan: on this iOS version fsgetpath only resolves HD Files' own files, so containers can't be found by scanning");
+        return nil;
+    }
+    HDScanCancellation *stop = nil;
+    if (!cache) {
+        stop = hd_full_scan_begin(inodeOnly ? HDLocalized(@"Internal Daemons") : HDLocalized(@"the app folders"), maxInode,
+                                  hd_full_scan_estimate(maxInode, sampleRate), nil,
+                                  hd_scan_checkpoint_load(fsid, firstId, maxInode, roots) != nil);
+        if (!stop) return nil;   // declined: progress kept, the next attempt asks again
+        qos = QOS_CLASS_USER_INITIATED;
+    }
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    HDScanProgress report = ^(int64_t done, int64_t total, const NSUInteger *counts) {
+        void (^progress)(int64_t, int64_t, NSUInteger) = nil;
+        NSUInteger index = 0;
+        @synchronized (gSharedScanGuard) { progress = gScanProgress; index = gScanProgressIndex; }
+        if (progress) progress(done, total, (index < roots.count ? known[index].count : 0) + (index < 8 ? counts[index] : 0));
+        if (stop && gFullScanProgress) gFullScanProgress(done, total, NO);
+    };
+    NSArray *lists = hd_scan_children(fsid, firstId, maxInode, roots, stop, qos, stop != nil, report, demand);
+    if (stop && stop.isCancelled) hd_scan_checkpoint_remove(roots);   // Stop: start over next time, and only when asked
+    if (stop) hd_full_scan_end(stop);
+    if (!lists) return nil;
+    NSMutableDictionary *saved = [NSMutableDictionary new];
+    NSMutableDictionary *scan = [NSMutableDictionary new];
+    for (NSUInteger i = 0; i < roots.count; i++) {
+        [known[i] addEntriesFromDictionary:lists[i]];
+        saved[roots[i]] = known[i];
+        scan[roots[i]] = hd_sorted_paths(known[i]);
+    }
+    double seconds = CFAbsoluteTimeGetCurrent() - started;
+    int64_t ids = maxInode >= firstId ? maxInode - firstId + 1 : 0;
+    hd_log(@"scan: %@ ids %lld-%lld (%lld ids) in %.1f s (%.0f ids/s, %@); %lu apps, %lu extensions, %lu daemons%@",
+           cache ? @"new" : [NSString stringWithFormat:@"full (%@)", whyFull ?: @"no saved scan"],
+           (long long)firstId, (long long)maxInode, (long long)ids, seconds, seconds > 0 ? ids / seconds : 0,
+           qos == QOS_CLASS_USER_INITIATED ? @"foreground" : @"background",
+           (unsigned long)known[0].count, (unsigned long)known[1].count, (unsigned long)known[2].count,
+           dropped ? [NSString stringWithFormat:@"; %lu removed since the last scan", (unsigned long)dropped] : @"");
+    hd_check_scan_completion(fsid, probeInode, @"containers");
+    hd_scan_cache_save(fsid, probeInode, fullAt, saved);
+    return scan;
+}
+
+// One scan per slot runs at a time. On iOS 26 the Internal Daemons id scan
+// (most of an hour the first time) has its own slot, so the lists that come
+// from the LaunchServices database never wait for it.
+// generation: bumped by hd_enumerate_invalidate. A worker publishes into the
+// slot only when the generation it started with is still current; callers
+// after an invalidation start a new worker, which first waits for the
+// detached one (previous) so the two never scan at the same time.
+@interface HDScanSlot : NSObject
+@property (nonatomic, strong) HDScanDemand *demand;
+@property (nonatomic, copy) NSDictionary<NSString *, NSArray<NSString *> *> *scan;
+@property (nonatomic) NSTimeInterval at;
+@property (nonatomic, strong) dispatch_group_t group;
+@property (nonatomic, strong) NSMutableDictionary *box;
+@property (nonatomic) NSUInteger generation;
+@property (nonatomic, strong) dispatch_group_t previous;
+@end
+@implementation HDScanSlot
+@end
+
+static HDScanSlot *hd_scan_slot(BOOL inode)
+{
+    static HDScanSlot *slots[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ slots[0] = [HDScanSlot new]; slots[1] = [HDScanSlot new]; });
+    return slots[inode ? 1 : 0];
+}
+
+static void hd_scan_slots_clear(void)
+{
+    for (int i = 0; i < 2; i++) {
+        HDScanSlot *slot = hd_scan_slot(i == 1);
+        slot.scan = nil;
+        slot.at = 0;
+        slot.generation++;
+        // A running worker keeps its own waiters but no longer serves new
+        // callers or fills the slot.
+        if (slot.group) {
+            slot.previous = slot.group;
+            [slot.demand abandon];
+            slot.group = nil;
+            slot.box = nil;
+        }
+    }
+}
+
+static NSArray<NSString *> *hd_shared_children(NSString *base, fsid_t fsid, HDScanCancellation *cancellation,
+                                               void (^progress)(int64_t, int64_t, NSUInteger))
+{
+    hd_shared_scan_setup();
+    NSUInteger baseIndex = [hd_shared_scan_roots() indexOfObject:base];
+    // iOS 26 lists apps and extensions from the LaunchServices database; only
+    // Internal Daemons need the (long) id scan.
+    BOOL inodeOnly = [base isEqualToString:@"/private/var/mobile/Containers/Data/InternalDaemon"];
+    HDScanSlot *slot = hd_scan_slot(inodeOnly);
+    id owner = [NSObject new];
+    dispatch_group_t group = nil;
+    NSMutableDictionary *box = nil;
+    HDScanDemand *demand = nil;
+    @synchronized (gSharedScanGuard) {
+        if (slot.scan && NSDate.date.timeIntervalSinceReferenceDate - slot.at < kHDSharedScanTTL) {
+            NSArray *cached = slot.scan[base];
+            if (progress) progress(1, 1, cached.count);
+            return cached;
+        }
+        if (progress) {
+            gScanProgress = [progress copy];
+            gScanProgressIndex = baseIndex;
+            gScanProgressOwner = owner;
+        }
+        BOOL joined = slot.group && [slot.demand join];
+        if (!joined) {
+            // A screen waiting for the result gets foreground priority; the
+            // worker count stays at half the cores either way.
+            qos_class_t qos = progress ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+            dispatch_group_t started = dispatch_group_create();
+            NSMutableDictionary *startedBox = [NSMutableDictionary new];
+            if (slot.group) {
+                // A paused worker is still winding down. Its eventual result
+                // must not overwrite the replacement worker's cache.
+                slot.generation++;
+                slot.scan = nil;
+                slot.at = 0;
+            }
+            NSUInteger generation = slot.generation;
+            dispatch_group_t previous = slot.group ?: slot.previous;
+            slot.previous = nil;
+            slot.group = started;
+            slot.box = startedBox;
+            slot.demand = [HDScanDemand new];
+            [slot.demand join];
+            HDScanDemand *workerDemand = slot.demand;
+            dispatch_group_enter(started);
+            dispatch_async(dispatch_get_global_queue(qos, 0), ^{
+                // A worker detached by an invalidation finishes first.
+                if (previous) dispatch_group_wait(previous, DISPATCH_TIME_FOREVER);
+                NSDictionary *scan = nil;
+                @try {
+#ifdef HD_ACCESS_TESTING
+                    if (hd_test_shared_scan_runner) scan = hd_test_shared_scan_runner(inodeOnly);
+                    else
+#endif
+                    scan = hd_run_shared_scan(fsid, qos, inodeOnly, workerDemand);
+                } @catch (NSException *exception) {
+                    hd_log(@"scan: exception %@", exception.reason);
+                }
+                @synchronized (gSharedScanGuard) {
+                    if (scan) {
+                        startedBox[@"scan"] = scan;   // its own waiters asked before any invalidation
+                        if (slot.generation == generation) {
+                            slot.scan = scan;
+                            slot.at = NSDate.date.timeIntervalSinceReferenceDate;
+                        } else {
+                            hd_log(@"scan: result started before a refresh not kept");
+                        }
+                    }
+                    if (slot.group == started) {
+                        slot.group = nil;
+                        slot.box = nil;
+                    }
+                }
+                dispatch_group_leave(started);
+            });
+        }
+        group = slot.group;
+        box = slot.box;
+        demand = slot.demand;
+    }
+    BOOL cancelled = NO;
+    while (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+        if (cancellation.isCancelled) { cancelled = YES; break; }
+    }
+    [demand leave];
+    NSArray<NSString *> *result = nil;
+    @synchronized (gSharedScanGuard) {
+        if (gScanProgressOwner == owner) { gScanProgress = nil; gScanProgressOwner = nil; }
+        if (!cancelled) result = box[@"scan"][base];
+    }
+    return result;
+}
+
+NSArray<NSString *> *hd_enumerate(NSString *dir, int64_t maxInode, HDScanCancellation *cancellation,
+                                  void (^progress)(int64_t, int64_t, NSUInteger))
+{
+    if (cancellation.isCancelled) return nil;
+    NSString *base = hd_norm(dir);  // /private/var/... form
+    struct stat baseStat = {0};
+    int baseError = lstat(base.fileSystemRepresentation, &baseStat);
+    if (baseError == 0 && !S_ISDIR(baseStat.st_mode)) {
+        hd_log(@"enumerate %@: base is not a directory", dir);
+        return nil;
+    }
+    if (baseError != 0 && errno != EACCES && errno != EPERM) {
+        hd_log(@"enumerate %@: base is missing (%@)", dir, hd_errno(errno));
+        return nil;
+    }
+    struct statfs sfs;
+    if (statfs(base.fileSystemRepresentation, &sfs) != 0) {
+        // The container parent may not even be stat-able without a token. In
+        // that case fall back to the data volume's fsid and let fsgetpath do
+        // the work; a denied parent is not the same thing as a missing parent.
+        if (statfs("/private/var/mobile", &sfs) != 0) {
+            hd_log(@"enumerate %@: statfs failed (%@)", dir, hd_errno(errno));
+            return nil;
+        }
+    }
+    fsid_t fsid = sfs.f_fsid;
+    BOOL dynamicBound = maxInode <= 0;
+    if (dynamicBound && [hd_shared_scan_roots() containsObject:base])
+        return hd_shared_children(base, fsid, cancellation, progress);
+    // iOS 26: a full scan takes about 40 minutes; the LaunchServices database
+    // lists the group containers of installed apps.
+    if (dynamicBound && !hd_system_areas_reachable() && gContainerListProvider &&
+        [base isEqualToString:@"/private/var/mobile/Containers/Shared/AppGroup"]) {
+        NSArray<NSString *> *all = gContainerListProvider(nil);
+        if (all.count) {
+            NSMutableArray *groups = [NSMutableArray new];
+            for (NSString *path in all)
+                if ([hd_norm(path).stringByDeletingLastPathComponent isEqualToString:base]) [groups addObject:hd_norm(path)];
+            NSUInteger stale = 0;
+            groups = [hd_existing_containers(groups, &stale) mutableCopy];
+            [groups sortUsingSelector:@selector(compare:)];
+            hd_log(@"enumerate %@: %lu group containers from the LaunchServices database%@", dir, (unsigned long)groups.count,
+                   stale ? [NSString stringWithFormat:@" (%lu no longer exist, skipped)", (unsigned long)stale] : @"");
+            if (progress) progress(1, 1, groups.count);
+            return groups;
+        }
+    }
+    int64_t probeInode = 0;
+    if (dynamicBound) {
+        maxInode = hd_volume_max_inode(fsid, &probeInode);
+        if (maxInode <= 0) {
+            hd_log(@"enumerate %@: dynamic inode limit unavailable; refusing to present a fixed-range partial scan as complete", dir);
+            return nil;
+        }
+    }
+    if (maxInode > INT64_MAX - 32768) {
+        hd_log(@"enumerate %@: inode bound is too large to scan safely", dir);
+        return nil;
+    }
+    HDScanCancellation *stop = nil;
+    if (dynamicBound) {
+        stop = hd_full_scan_begin(base.lastPathComponent, maxInode, hd_full_scan_estimate(maxInode, 0), cancellation,
+                                  hd_scan_checkpoint_load(fsid, 1, maxInode, @[base]) != nil);
+        if (!stop) return nil;   // declined: progress kept, the next attempt asks again
+    }
+    // Either the caller's cancellation or the scan window's Stop ends it.
+    HDScanCancellation *either = stop ?: cancellation;
+    if (stop && cancellation) {
+        either = [HDScanCancellation new];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            while (!either.isCancelled) {
+                if (stop.isCancelled || cancellation.isCancelled) { [either cancel]; break; }
+                usleep(200000);
+            }
+        });
+    }
+    NSArray *lists = hd_scan_children(fsid, 1, maxInode, @[base], either, QOS_CLASS_USER_INITIATED, stop != nil,
+        ^(int64_t done, int64_t total, const NSUInteger *counts) {
+            if (progress) progress(done, total, counts[0]);
+            if (stop && gFullScanProgress) gFullScanProgress(done, total, NO);
+        }, nil);
+    if (stop && stop.isCancelled) hd_scan_checkpoint_remove(@[base]);
+    if (stop) { hd_full_scan_end(stop); [either cancel]; }
+    if (!lists) return nil;
+    if (dynamicBound) hd_check_scan_completion(fsid, probeInode, dir);
+    return hd_sorted_paths(lists.firstObject);
+}
+
+BOOL hd_stat(NSString *path, struct stat *st)
+{
+    if (lstat(path.fileSystemRepresentation, st) == 0) return YES;
+    if (!hd_is_denied(errno)) return NO;
+    if (hd_grant(path.stringByDeletingLastPathComponent) && lstat(path.fileSystemRepresentation, st) == 0) return YES;
+    return NO;
+}
+
+#ifdef HD_ACCESS_TESTING
+static BOOL hd_test_measure_without_bulk;   // the tests run both readers
+// The tests make the bulk call fail: 1 the call itself on every other batch,
+// 2 every third entry (as an error the kernel reports for that entry).
+static int hd_test_measure_bulk_failure;
+#endif
+
+// Opens a folder for measuring. Opened directly: the children come from this
+// walk (lstat types), so a component can only be a link after a swap, and
+// measuring never writes. Walking every path from "/" again cost about ten
+// opens per directory. Sandbox tokens are asked for sparingly: a token for the
+// measured folder covers its subfolders, so a denied subfolder gets at most a
+// few tries per measurement (a failed query isn't remembered by hd_grant and
+// costs two round trips under the global grant lock). EACCES is file
+// permissions, which no token changes.
+static int hd_measure_open(NSString *path, BOOL isRoot, NSUInteger *grantTries)
+{
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && (isRoot ? hd_is_denied(errno) : errno == EPERM && *grantTries < 3)) {
+        int denied = errno;
+        if (!isRoot) (*grantTries)++;
+        if (hd_grant(path)) fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        else errno = denied;
+    }
+    return fd;
+}
+
+// The object types getattrlistbulk reports (enum vtype). The iOS SDK leaves
+// out <sys/vnode.h>, which names them; the values are part of the kernel ABI.
+enum { kHDObjectNone = 0, kHDObjectRegular = 1, kHDObjectDirectory = 2 };
+
+// What the bulk reader couldn't read, for the Log: a few lines per run, so a
+// device where it fails says why without filling the Log.
+static void hd_measure_note_bulk_failure(NSString *what, int err)
+{
+    static atomic_uint logged;
+    if (atomic_fetch_add(&logged, 1) < 20)
+        hd_log(@"measure: bulk read failed for %@ (%@); read with stat instead", what, hd_errno(err));
+}
+
+// One entry as readdir plus fstatat reads it: a regular file's size goes to
+// *total, a folder to `pending`, links and other types are left out.
+static void hd_measure_stat_entry(int fd, const char *name, NSString *path, unsigned long long *total,
+                                  NSMutableArray<NSString *> *pending, NSUInteger *skipped,
+                                  void (^noteLimit)(NSString *what, int err))
+{
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int err = errno;
+        if (err == ENOENT) (*skipped)++;   // removed since it was listed
+        else noteLimit([path stringByAppendingPathComponent:@(name)], err);
+        return;
+    }
+    if (S_ISREG(st.st_mode)) *total += (unsigned long long)MAX((off_t)0, st.st_size);
+    else if (S_ISDIR(st.st_mode)) {
+        NSString *child = [NSFileManager.defaultManager stringWithFileSystemRepresentation:name length:strlen(name)];
+        if (child) [pending addObject:[path stringByAppendingPathComponent:child]];
+    }
+}
+
+// Adds the sizes of the regular files in the open folder `fd` to *total and
+// its subfolders to `pending`; links are not followed. Closes `fd`. Entries
+// removed since they were listed count in *skipped; anything else that can't
+// be read goes to `noteLimit`.
+//
+// One getattrlistbulk call gives name, type and size of hundreds of entries;
+// readdir with an fstatat per entry needed a call each (about 1.5 times the
+// time for a large tree). The bulk reader never decides that something can't
+// be measured: an entry it reports an error for is read again with fstatat,
+// and a folder it fails on is read again with readdir, as before 0.9.40
+// (Alipay's data showed "size unavailable" in 0.9.40 only).
+static void hd_measure_directory(int fd, NSString *path, HDScanCancellation *cancellation, unsigned long long *total,
+                                 NSMutableArray<NSString *> *pending, NSUInteger *skipped,
+                                 void (^noteLimit)(NSString *what, int err))
+{
+    struct attrlist wanted = {0};
+    wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
+    wanted.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
+    wanted.fileattr = ATTR_FILE_DATALENGTH;
+    BOOL bulk = YES;
+#ifdef HD_ACCESS_TESTING
+    if (hd_test_measure_without_bulk) bulk = NO;
+#endif
+    // Kept apart until the folder is read to the end: if the bulk call fails
+    // halfway, readdir reads the whole folder again and these are dropped.
+    unsigned long long bulkTotal = 0;
+    NSUInteger bulkSkipped = 0;
+    NSMutableArray<NSString *> *bulkFolders = [NSMutableArray new];
+    // Heap, not stack: this runs on dispatch worker threads.
+    static const size_t kBufferSize = 128 * 1024;
+    char *buffer = bulk ? malloc(kBufferSize) : NULL;
+    if (!buffer) bulk = NO;
+    while (bulk) {
+        if (cancellation.isCancelled) break;
+        int count = getattrlistbulk(fd, &wanted, buffer, kBufferSize, 0);
+#ifdef HD_ACCESS_TESTING
+        static _Thread_local int batches;
+        if (count > 0 && hd_test_measure_bulk_failure == 1 && batches++ % 2 == 1) { count = -1; errno = EIO; }
+#endif
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            // Not supported here (ENOTSUP, EINVAL) or failed: readdir takes over.
+            if (err != ENOTSUP && err != EINVAL) hd_measure_note_bulk_failure(path, err);
+            bulk = NO;
+            break;
+        }
+        char *entry = buffer;
+        for (int i = 0; i < count; i++) {
+            char *field = entry;
+            uint32_t length;
+            memcpy(&length, field, sizeof(length));
+            field += sizeof(uint32_t);
+            attribute_set_t returned;
+            memcpy(&returned, field, sizeof(returned));
+            field += sizeof(attribute_set_t);
+            uint32_t entryError = 0;
+            if (returned.commonattr & ATTR_CMN_ERROR) {
+                memcpy(&entryError, field, sizeof(entryError));
+                field += sizeof(uint32_t);
+            }
+            const char *name = NULL;
+            if (returned.commonattr & ATTR_CMN_NAME) {
+                attrreference_t reference;
+                memcpy(&reference, field, sizeof(reference));
+                name = field + reference.attr_dataoffset;
+                field += sizeof(attrreference_t);
+            }
+            fsobj_type_t type = kHDObjectNone;
+            BOOL typed = (returned.commonattr & ATTR_CMN_OBJTYPE) != 0;
+            if (typed) {
+                memcpy(&type, field, sizeof(type));
+                field += sizeof(fsobj_type_t);
+            }
+            entry += length;
+#ifdef HD_ACCESS_TESTING
+            if (hd_test_measure_bulk_failure == 2 && i % 3 == 0) entryError = EPERM;
+#endif
+            if (!name || !name[0]) { noteLimit(path, entryError ?: EIO); continue; }
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            BOOL sized = (returned.fileattr & ATTR_FILE_DATALENGTH) != 0;
+            if (entryError || !typed || (type == kHDObjectRegular && !sized)) {
+                // Not answered in bulk: ask for this entry alone.
+                if (entryError && entryError != ENOENT)
+                    hd_measure_note_bulk_failure([path stringByAppendingPathComponent:@(name)], (int)entryError);
+                hd_measure_stat_entry(fd, name, path, &bulkTotal, bulkFolders, &bulkSkipped, noteLimit);
+                continue;
+            }
+            if (type == kHDObjectRegular) {
+                off_t size;
+                memcpy(&size, field, sizeof(size));
+                bulkTotal += (unsigned long long)MAX((off_t)0, size);
+            } else if (type == kHDObjectDirectory) {
+                NSString *child = [NSFileManager.defaultManager stringWithFileSystemRepresentation:name length:strlen(name)];
+                if (child) [bulkFolders addObject:[path stringByAppendingPathComponent:child]];
+            }
+        }
+    }
+    free(buffer);
+    if (bulk || cancellation.isCancelled) {
+        *total += bulkTotal;
+        *skipped += bulkSkipped;
+        [pending addObjectsFromArray:bulkFolders];
+        close(fd);
+        return;
+    }
+    // From the start again: what the bulk call read before it failed is dropped.
+    if (lseek(fd, 0, SEEK_SET) < 0) { int err = errno; close(fd); noteLimit(path, err); return; }
+
+    DIR *stream = fdopendir(fd);
+    if (!stream) { int err = errno; close(fd); noteLimit(path, err); return; }
+    rewinddir(stream);
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(stream))) {
+        if (cancellation.isCancelled) break;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (entry->d_type == DT_LNK) continue;
+        hd_measure_stat_entry(fd, entry->d_name, path, total, pending, skipped, noteLimit);
+        errno = 0;
+    }
+    if (errno) noteLimit(path, errno);
+    closedir(stream);
+}
+
+// The plain measurement (Show Folder Sizes, App Group sizes): the same walk as
+// the resumable one below, without its journal and queue trips.
+HDMeasureResult hd_measure_tree(NSString *dir, HDScanCancellation *cancellation, unsigned long long *bytes)
+{
+    if (cancellation.isCancelled) return HDMeasureResultCancelled;
+    struct stat st = {0};
+    if (!hd_stat(dir, &st)) {
+        struct stat direct = {0};
+        if (lstat(dir.fileSystemRepresentation, &direct) != 0 &&
+            (errno == ENOENT || errno == ENOTDIR)) return HDMeasureResultMissing;
+        return HDMeasureResultLimited;
+    }
+    if (!S_ISDIR(st.st_mode)) return HDMeasureResultLimited;
+
+    unsigned long long total = 0;
+    __block BOOL limited = NO;
+    __block NSString *firstLimit = nil;
+    void (^noteLimit)(NSString *, int) = ^(NSString *what, int err) {
+        limited = YES;
+        if (!firstLimit) firstLimit = [NSString stringWithFormat:@"%@ (%@)", what, hd_errno(err)];
+    };
+    NSUInteger grantTries = 0, skipped = 0;
+    NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:dir];
+    while (pending.count) @autoreleasepool {
+        if (cancellation.isCancelled) return HDMeasureResultCancelled;
+        NSString *path = pending.lastObject;
+        [pending removeLastObject];
+        BOOL isRoot = [path isEqualToString:dir];
+        int fd = hd_measure_open(path, isRoot, &grantTries);
+        // A subfolder removed since it was listed was simply not there.
+        if (fd < 0 && !isRoot && (errno == ENOENT || errno == ENOTDIR)) continue;
+        if (fd < 0) { noteLimit(path, errno); continue; }
+        hd_measure_directory(fd, path, cancellation, &total, pending, &skipped, noteLimit);
+    }
+    if (cancellation.isCancelled) return HDMeasureResultCancelled;
+    if (bytes) *bytes = total;
+    if (firstLimit) hd_log(@"measure: %@ limited, first at %@", dir.lastPathComponent, firstLimit);
+    return limited ? HDMeasureResultLimited : HDMeasureResultKnown;
+}
+
+static NSArray *hd_measure_identity(const struct stat *st)
+{
+    return @[@(st->st_dev), @(st->st_ino), @(st->st_birthtimespec.tv_sec), @(st->st_birthtimespec.tv_nsec)];
+}
+
+// Measurement progress is saved at most this often (the recovery tests save
+// after every directory to cover a kill right after the first one).
+// One trip to the mutation queue measures directories for up to this long
+// (one directory per trip in the tests), so writes can still run in between
+// without a queue hop for every directory.
+#ifdef HD_ACCESS_TESTING
+static const NSTimeInterval kHDMeasureSaveInterval = 0;
+static const NSTimeInterval kHDMeasureSlice = 0;
+#else
+static const NSTimeInterval kHDMeasureSaveInterval = 20.0;
+static const NSTimeInterval kHDMeasureSlice = 0.05;
+#endif
+
+HDMeasureResult hd_measure_tree_resumable(NSString *dir, NSString *scope, NSString *taskID,
+    HDScanCancellation *cancellation, unsigned long long *bytes, void (^performIO)(void (^work)(void)))
+{
+    if (cancellation.isCancelled) return HDMeasureResultCancelled;
+    __block struct stat rootStat = {0};
+    __block BOOL rootOK = NO;
+    performIO(^{ rootOK = hd_stat(dir, &rootStat) && S_ISDIR(rootStat.st_mode); });
+    if (!rootOK) return hd_measure_tree(dir, cancellation, bytes);
+    NSArray *identity = hd_measure_identity(&rootStat);
+    NSString *key = [NSString stringWithFormat:@"measure:%@:%@", scope, dir];
+    NSDictionary *saved = HDScanJournalLoad(key);
+    NSArray *pendingSaved = saved[@"pending"];
+    BOOL valid = [saved[@"task"] isEqual:taskID] && [saved[@"identity"] isEqual:identity] &&
+        [pendingSaved isKindOfClass:NSArray.class] && [saved[@"bytes"] isKindOfClass:NSNumber.class] &&
+        [saved[@"bytes"] longLongValue] >= 0 && [saved[@"limited"] isKindOfClass:NSNumber.class];
+    NSString *prefix = [dir stringByAppendingString:@"/"];
+    for (id path in valid ? pendingSaved : @[]) {
+        // Not stringByStandardizingPath: it strips "/private", so every
+        // container path (/private/var/…) compared unequal and the saved
+        // progress was thrown away.
+        if (![path isKindOfClass:NSString.class] || !HDAbsolutePathGrammar(path) ||
+            (![path isEqual:dir] && ![path hasPrefix:prefix])) valid = NO;
+    }
+    NSMutableArray *pending = valid ? [pendingSaved mutableCopy] : [NSMutableArray arrayWithObject:dir];
+    __block unsigned long long total = valid ? [saved[@"bytes"] unsignedLongLongValue] : 0;
+    __block BOOL limited = valid && [saved[@"limited"] boolValue];
+    if (valid) hd_log(@"measure: resuming %@ (%lu directories remaining)", dir.lastPathComponent, (unsigned long)pending.count);
+    // Small directories finish before the first save; a finished measurement
+    // removes its journal.
+    NSTimeInterval lastSave = NSDate.date.timeIntervalSinceReferenceDate;
+    __block NSUInteger grantTries = 0;
+    __block NSUInteger skipped = 0;
+    __block NSString *firstLimit = nil;
+    void (^noteLimit)(NSString *, int) = ^(NSString *what, int err) {
+        limited = YES;
+        if (!firstLimit) firstLimit = [NSString stringWithFormat:@"%@ (%@)", what, hd_errno(err)];
+    };
+    while (pending.count) {
+        if (!hd_scan_wait(cancellation)) return HDMeasureResultCancelled;
+        // A slice of directories per trip to the mutation queue. Never hold a
+        // descriptor or a sandbox token across a saved checkpoint.
+        performIO(^{
+            CFAbsoluteTime sliceStart = CFAbsoluteTimeGetCurrent();
+            do @autoreleasepool {
+                if (cancellation.isCancelled) return;
+                NSString *path = pending.lastObject;
+                [pending removeLastObject];
+                BOOL isRoot = [path isEqualToString:dir];
+                int fd = hd_measure_open(path, isRoot, &grantTries);
+                // A subfolder removed since it was listed (crash logs and
+                // caches change while they are measured) was simply not there.
+                if (fd < 0 && !isRoot && (errno == ENOENT || errno == ENOTDIR)) { skipped++; continue; }
+                if (fd < 0) { noteLimit(path, errno); continue; }
+                hd_measure_directory(fd, path, cancellation, &total, pending, &skipped, noteLimit);
+            } while (pending.count && CFAbsoluteTimeGetCurrent() - sliceStart < kHDMeasureSlice);
+        });
+        if (cancellation.isCancelled) return HDMeasureResultCancelled;
+        NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+        if (pending.count && now - lastSave >= kHDMeasureSaveInterval) {
+            if (!HDScanJournalSave(key, @{@"task": taskID, @"identity": identity, @"pending": pending,
+                                         @"bytes": @(total), @"limited": @(limited)}))
+                hd_log(@"measure: cannot save progress for %@", dir.lastPathComponent);
+            lastSave = now;
+        }
+    }
+    HDScanJournalRemove(key);
+    if (bytes) *bytes = total;
+    if (firstLimit) hd_log(@"measure: %@ limited, first at %@", dir.lastPathComponent, firstLimit);
+    if (skipped) hd_log(@"measure: %@: %lu entries removed while measuring", dir.lastPathComponent, (unsigned long)skipped);
+    return limited ? HDMeasureResultLimited : HDMeasureResultKnown;
+}
+
+static BOOL hd_directory_current(NSString *path, int fd)
+{
+    int current = HDOpenDirectoryNoLinksFlags(path, O_SEARCH);
+    struct stat a, b;
+    BOOL ok = current >= 0 && fstat(current, &a) == 0 && fstat(fd, &b) == 0 && HDSameObject(&a, &b);
+    if (current >= 0) close(current);
+    return ok;
+}
+
+static BOOL hd_remove_entry(int parent, NSString *name, NSString *path, unsigned long long *freed,
+                            HDScanCancellation *cancellation);
+
+// Purge uses fd-relative removal, so the path is only a swap detector. One
+// lstat is enough; reopening every ancestor for every child is needlessly
+// expensive on large caches.
+static BOOL hd_purge_root_matches(NSString *path, int fd)
+{
+    struct stat pathStat, fdStat;
+    return lstat(path.fileSystemRepresentation, &pathStat) == 0 &&
+           fstat(fd, &fdStat) == 0 && HDSameObject(&pathStat, &fdStat);
+}
+
+static NSString *const kHDMetadataPlistName = @".com.apple.mobile_container_manager.metadata.plist";
+
+static BOOL hd_purge_fd_keeping(int fd, NSString *path, unsigned long long *freed, HDScanCancellation *cancellation,
+                                NSString *keep);
+
+static BOOL hd_purge_fd(int fd, NSString *path, unsigned long long *freed, HDScanCancellation *cancellation)
+{
+    return hd_purge_fd_keeping(fd, path, freed, cancellation, nil);
+}
+
+// `keep` (optional): a name directly inside the folder that is left alone.
+static BOOL hd_purge_fd_keeping(int fd, NSString *path, unsigned long long *freed, HDScanCancellation *cancellation,
+                                NSString *keep)
+{
+    int listing = dup(fd);
+    if (listing < 0) return NO;
+    DIR *dir = fdopendir(listing);
+    if (!dir) { close(listing); return NO; }
+    BOOL ok = YES;
+    for (;;) {
+        if (cancellation.isCancelled) { ok = NO; break; }
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { if (errno) ok = NO; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        @autoreleasepool {
+        NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)];
+        if (!name) { ok = NO; break; }
+        if (keep && [name isEqualToString:keep]) continue;
+        HD_TREE_HOOK(@"purgeChild", path);
+        // Fail closed on changed ancestry; all removal remains fd-relative even
+        // in the final race window. Symlink children are unlinked, never followed.
+        if (!hd_purge_root_matches(path, fd)) { ok = NO; break; }
+        if (!hd_remove_entry(fd, name, [path stringByAppendingPathComponent:name], freed, cancellation)) ok = NO;
+        }
+    }
+    if (closedir(dir) != 0) ok = NO;
+    return ok;
+}
+
+static BOOL hd_remove_entry(int parent, NSString *name, NSString *path, unsigned long long *freed,
+                            HDScanCancellation *cancellation)
+{
+    if (cancellation.isCancelled) return NO;
+    const char *item = name.fileSystemRepresentation;
+    struct stat before, current;
+    if (fstatat(parent, item, &before, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+    BOOL directory = S_ISDIR(before.st_mode);
+    if (directory) {
+        int child = openat(parent, item, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (child < 0 && hd_is_denied(errno) && hd_grant(path))
+            child = openat(parent, item, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (child < 0) return NO;
+        BOOL ok = fstat(child, &current) == 0 && HDSameObject(&before, &current) &&
+            hd_purge_root_matches(path, child) && hd_purge_fd(child, path, freed, cancellation);
+        close(child);
+        if (!ok) return NO;
+    }
+    if (fstatat(parent, item, &current, AT_SYMLINK_NOFOLLOW) != 0 || !HDSameObject(&before, &current) ||
+        (current.st_mode & S_IFMT) != (before.st_mode & S_IFMT)) return NO;
+    int rc = unlinkat(parent, item, directory ? AT_REMOVEDIR : 0);
+    if (rc != 0 && hd_is_denied(errno) && hd_grant(path.stringByDeletingLastPathComponent)) {
+        if (fstatat(parent, item, &current, AT_SYMLINK_NOFOLLOW) != 0 || !HDSameObject(&before, &current)) return NO;
+        rc = unlinkat(parent, item, directory ? AT_REMOVEDIR : 0);
+    }
+    // A user-immutable or append-only flag (on the item or its folder) makes
+    // unlink fail with EPERM even for the owner. The owner may clear those
+    // flags, so clear them and try once more. System flags stay untouched.
+    if (rc != 0 && errno == EPERM &&
+        fstatat(parent, item, &current, AT_SYMLINK_NOFOLLOW) == 0 && HDSameObject(&before, &current)) {
+        const uint32_t userLocks = UF_IMMUTABLE | UF_APPEND;
+        struct stat parentStat = {0};
+        BOOL cleared = NO;
+        if (fstat(parent, &parentStat) == 0 && (parentStat.st_flags & userLocks))
+            cleared = fchflags(parent, parentStat.st_flags & ~userLocks) == 0;
+        if ((current.st_flags & userLocks) && !S_ISLNK(current.st_mode)) {
+            int flagsFd = openat(parent, item, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC |
+                                 (directory ? O_DIRECTORY : 0));
+            struct stat opened;
+            if (flagsFd >= 0 && fstat(flagsFd, &opened) == 0 && HDSameObject(&before, &opened) &&
+                fchflags(flagsFd, opened.st_flags & ~userLocks) == 0) cleared = YES;
+            if (flagsFd >= 0) close(flagsFd);
+        }
+        if (cleared) {
+            hd_log(@"purge: cleared lock flags (item 0x%x, folder 0x%x) on %@",
+                   current.st_flags, parentStat.st_flags, path);
+            rc = unlinkat(parent, item, directory ? AT_REMOVEDIR : 0);
+        } else {
+            errno = EPERM;
+        }
+    }
+    if (rc == 0 && !directory && freed) *freed += (unsigned long long)before.st_size;
+    if (rc != 0) {
+        int err = errno;
+        hd_log(@"purge: %@ -> %@ (flags 0x%x, uid %u, mode %o)", path, hd_errno(err),
+               current.st_flags, current.st_uid, current.st_mode & 07777);
+    }
+    return rc == 0;
+}
+
+BOOL hd_purge_contents_cancellable(NSString *dir, unsigned long long *freed, HDScanCancellation *cancellation)
+{
+    if (cancellation.isCancelled) return NO;
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(dir))) return NO;
+    int fd = hd_open_directory(dir);
+    if (fd < 0) {
+        if (errno == ENOENT) return YES;
+        hd_log(@"purge: %@ -> unsafe ancestry or inaccessible (%@)", dir, hd_errno(errno));
+        return NO;
+    }
+    BOOL ok = hd_purge_fd(fd, dir, freed, cancellation);
+    close(fd);
+    return ok;
+}
+
+BOOL hd_purge_contents_expecting(NSString *dir, dev_t device, ino_t inode, unsigned long long *freed,
+                                 HDScanCancellation *cancellation)
+{
+    if (cancellation.isCancelled) return NO;
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(dir))) return NO;
+    int fd = hd_open_directory(dir);
+    if (fd < 0) {
+        if (errno == ENOENT) return YES;
+        hd_log(@"purge: %@ -> unsafe ancestry or inaccessible (%@)", dir, hd_errno(errno));
+        return NO;
+    }
+    // The folder opened must be the one that was scanned and validated: a
+    // folder put in its place meanwhile is left alone.
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !S_ISDIR(opened.st_mode) || opened.st_dev != device || opened.st_ino != inode) {
+        hd_log(@"purge: %@ -> not the folder that was scanned, left alone", dir);
+        close(fd);
+        return NO;
+    }
+    BOOL ok = hd_purge_fd(fd, dir, freed, cancellation);
+    close(fd);
+    return ok;
+}
+
+BOOL hd_purge_contents(NSString *dir, unsigned long long *freed)
+{
+    return hd_purge_contents_cancellable(dir, freed, nil);
+}
+
+BOOL hd_purge_contents_keeping_metadata(NSString *dir, unsigned long long *freed)
+{
+    if (!HDAbsolutePathGrammar(HDCanonicalVarPath(dir))) return NO;
+    int fd = hd_open_directory(dir);
+    if (fd < 0) {
+        if (errno == ENOENT) return YES;
+        hd_log(@"purge: %@ -> unsafe ancestry or inaccessible (%@)", dir, hd_errno(errno));
+        return NO;
+    }
+    BOOL ok = hd_purge_fd_keeping(fd, dir, freed, nil, kHDMetadataPlistName);
+    close(fd);
+    return ok;
+}
+
+// Flush a completed staging tree without following any links or opening special
+// files. This does not claim to snapshot a concurrently changing source tree.
+static BOOL hd_sync_entry(int parent, NSString *name)
+{
+    struct stat st;
+    if (fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) != 0) return NO;
+    if (S_ISLNK(st.st_mode)) return YES;
+    if (S_ISREG(st.st_mode)) {
+        int fd = HDOpenRegularAt(parent, name.fileSystemRepresentation, O_RDONLY, 0);
+        if (fd < 0) return NO;
+        struct stat current;
+        BOOL ok = fstat(fd, &current) == 0 && HDSameObject(&st, &current) && fsync(fd) == 0;
+        close(fd); return ok;
+    }
+    if (!S_ISDIR(st.st_mode)) { errno = EINVAL; return NO; }
+    int fd = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NO;
+    int listing = dup(fd);
+    DIR *dir = listing >= 0 ? fdopendir(listing) : NULL;
+    if (!dir) { if (listing >= 0) close(listing); close(fd); return NO; }
+    BOOL ok = YES;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { if (errno) ok = NO; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        NSString *child = [NSFileManager.defaultManager stringWithFileSystemRepresentation:entry->d_name length:strlen(entry->d_name)];
+        if (!child || !hd_sync_entry(fd, child)) { ok = NO; break; }
+    }
+    if (closedir(dir) != 0) ok = NO;
+    if (ok && fsync(fd) != 0) ok = NO;
+    close(fd);
+    return ok;
+}
+
+// Sockets, FIFOs and device files can't be copied (NSFileManager fails the
+// whole tree with "couldn't be copied", ENOTSUP) and hold no data: apps leave
+// sockets in tmp and Library. They show as 0 KB files (issue #48). The copy
+// leaves them out; every other error still stops it.
+@interface HDSkipSpecialFiles : NSObject <NSFileManagerDelegate>
+@property (nonatomic) NSUInteger skipped;
+@end
+
+static BOOL hd_is_special_file(NSString *path)
+{
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
+    return S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode);
+}
+
+@implementation HDSkipSpecialFiles
+- (BOOL)fileManager:(NSFileManager *)fm shouldProceedAfterError:(NSError *)error
+  copyingItemAtPath:(NSString *)src toPath:(NSString *)dst
+{
+    (void)fm; (void)error; (void)dst;
+    if (!hd_is_special_file(src)) return NO;
+    self.skipped++;
+    return YES;
+}
+@end
+
+// `replace`: a same-named destination item is swapped out (restore callers);
+// otherwise installation is RENAME_EXCL and such an item fails the copy.
+static BOOL hd_copy_contents_mode(NSString *srcDir, NSString *dstDir, BOOL replace,
+                                  BOOL (^cancelled)(void), NSString **errorText)
+{
+    srcDir = HDCanonicalVarPath(srcDir);
+    dstDir = HDCanonicalVarPath(dstDir);
+    if (!HDAbsolutePathGrammar(srcDir) || !HDAbsolutePathGrammar(dstDir) || [srcDir isEqual:dstDir] ||
+        [srcDir hasPrefix:[dstDir stringByAppendingString:@"/"]] || [dstDir hasPrefix:[srcDir stringByAppendingString:@"/"]]) {
+        if (errorText) *errorText = HDLocalized(@"Source and destination trees overlap or have invalid paths");
+        return NO;
+    }
+    NSFileManager *fm = [NSFileManager new];
+    HDSkipSpecialFiles *skipper = [HDSkipSpecialFiles new];
+    fm.delegate = skipper;
+    int source = hd_open_directory(srcDir);
+    if (source < 0) { if (errorText) *errorText = hd_errno(errno); return NO; }
+    int destination = HDCreateDirectoriesNoLinksMode(dstDir, 0755);
+    if (destination < 0 && hd_is_denied(errno) && hd_grant(dstDir.stringByDeletingLastPathComponent))
+        destination = HDCreateDirectoriesNoLinksMode(dstDir, 0755);
+    struct stat srcStat, dstStat;
+    if (destination < 0 || fstat(source, &srcStat) != 0 || fstat(destination, &dstStat) != 0 || HDSameObject(&srcStat, &dstStat)) {
+        if (errorText) *errorText = HDLocalized(@"Cannot safely open distinct source and destination folders");
+        close(source); if (destination >= 0) close(destination); return NO;
+    }
+    NSError *error = nil;
+    NSArray *children = [fm contentsOfDirectoryAtPath:srcDir error:&error];
+    if (!children) {
+        if (errorText) *errorText = error.localizedDescription ?: HDLocalized(@"Cannot read the source folder");
+        close(source); close(destination); return NO;
+    }
+    BOOL allOk = YES, metadataSkipped = NO;
+    NSString *firstFailure = nil;
+    for (NSString *name in children) {
+        if (cancelled && cancelled()) { allOk = NO; firstFailure = firstFailure ?: @"Cancelled"; break; }
+        if (!hd_directory_current(srcDir, source) || !hd_directory_current(dstDir, destination)) {
+            allOk = NO; firstFailure = firstFailure ?: HDLocalized(@"A copy root changed during copying"); break;
+        }
+        NSString *src = [srcDir stringByAppendingPathComponent:name];
+        NSString *dst = [dstDir stringByAppendingPathComponent:name];
+        if (hd_is_special_file(src)) { skipper.skipped++; continue; }
+        if ([name isEqualToString:kHDMetadataPlistName]) { metadataSkipped = YES; continue; }
+        NSString *stageName = [@".hd-copy-stage-" stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSString *stagePath = [dstDir stringByAppendingPathComponent:stageName];
+        if (mkdirat(destination, stageName.fileSystemRepresentation, 0700) != 0) {
+            allOk = NO; firstFailure = firstFailure ?: hd_errno(errno); continue;
+        }
+        int stage = openat(destination, stageName.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (stage < 0) { allOk = NO; firstFailure = firstFailure ?: hd_errno(errno); continue; }
+        NSString *newPath = [stagePath stringByAppendingPathComponent:@"New"];
+        HD_TREE_HOOK(@"copyReady", src);
+        NSError *copyError = nil;
+        BOOL ok = hd_directory_current(stagePath, stage) && [fm copyItemAtPath:src toPath:newPath error:&copyError];
+        if (!ok && hd_grant(src) && hd_directory_current(srcDir, source) && hd_directory_current(stagePath, stage)) {
+            if (hd_remove_entry(stage, @"New", newPath, NULL, nil)) {
+                NSError *retryError = nil;
+                ok = [fm copyItemAtPath:src toPath:newPath error:&retryError];
+                if (!ok) copyError = retryError ?: copyError;
+            }
+        }
+        if (ok) ok = hd_sync_entry(stage, @"New") && fsync(stage) == 0;
+        HD_TREE_HOOK(@"copyStaged", dst);
+        if (ok) ok = hd_directory_current(srcDir, source) && hd_directory_current(dstDir, destination) && hd_directory_current(stagePath, stage);
+        BOOL installed = NO;
+        if (ok) {
+            struct stat previous;
+            BOOL exists = fstatat(destination, name.fileSystemRepresentation, &previous, AT_SYMLINK_NOFOLLOW) == 0;
+            if (!exists && errno != ENOENT) ok = NO;
+            if (ok) {
+                // Swap retains the previous destination at stage/New until the
+                // copy has completed and the new namespace has been flushed.
+                // Without `replace`, RENAME_EXCL fails (EEXIST) on any item
+                // that appeared meanwhile, and that item stays untouched.
+                installed = renameatx_np(stage, "New", destination, name.fileSystemRepresentation,
+                                         exists && replace ? RENAME_SWAP : RENAME_EXCL) == 0;
+                ok = installed && fsync(destination) == 0 && fsync(stage) == 0;
+            }
+        }
+        NSString *failure = ok ? nil : copyError.localizedDescription ?: hd_errno(errno);
+        // Never erase the preserved destination if installation durability failed.
+        BOOL cleaned = !installed || ok;
+        if (cleaned) cleaned = hd_remove_entry(stage, @"New", newPath, NULL, nil);
+        close(stage);
+        if (cleaned) cleaned = unlinkat(destination, stageName.fileSystemRepresentation, AT_REMOVEDIR) == 0 && fsync(destination) == 0;
+        if (!ok || !cleaned) {
+            allOk = NO;
+            NSString *message = cleaned ? failure : [NSString stringWithFormat:@"%@; staging/recovery contents retained at %@", failure ?: hd_errno(errno), stagePath];
+            firstFailure = firstFailure ?: message;
+            hd_log(@"copy: %@ -> %@: %@", src, dst, message);
+        }
+    }
+    close(source); close(destination);
+    if (errorText && !allOk) *errorText = firstFailure;
+    hd_log(@"copy: %@ -> %@ (%lu items) %@%@", srcDir, dstDir, (unsigned long)children.count, allOk ? @"OK" : @"with errors",
+           skipper.skipped ? [NSString stringWithFormat:@"; %lu sockets or pipes left out", (unsigned long)skipper.skipped] : @"");
+    if (metadataSkipped) hd_log(@"copy: %@: the container's metadata file is iOS's own and was left out", srcDir);
+    return allOk;
+}
+
+BOOL hd_copy_contents(NSString *srcDir, NSString *dstDir, NSString **errorText)
+{
+    return hd_copy_contents_mode(srcDir, dstDir, YES, nil, errorText);
+}
+
+BOOL hd_copy_tree_new(NSString *srcDir, NSString *dstDir, BOOL (^cancelled)(void), NSString **errorText)
+{
+    NSString *parent = dstDir.stringByDeletingLastPathComponent;
+    NSString *stage = [parent stringByAppendingPathComponent:[@".hd-new-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    struct stat st;
+    if (hd_stat(dstDir, &st)) {
+        if (errorText) *errorText = HDLocalized(@"An item with that name already exists");
+        return NO;
+    }
+    if (!hd_create_dir(stage, errorText)) return NO;
+    NSString *error = nil;
+    BOOL ok = hd_copy_contents_mode(srcDir, stage, NO, cancelled, &error);
+    HD_TREE_HOOK(@"publishReady", dstDir);
+    if (ok && cancelled && cancelled()) { ok = NO; error = @"Cancelled"; }
+    // Publication: one no-replace rename, after which the copy is complete.
+    if (ok) ok = hd_rename(stage, dstDir.lastPathComponent, &error);
+    if (!ok) {
+        // Only this call's private staging folder is removed (no backups).
+        unsigned long long freed = 0;
+        BOOL removed = hd_purge_contents(stage, &freed) && hd_delete(stage, NULL);
+        if (!removed) {
+            hd_log(@"copy tree: could not remove staging folder %@", stage);
+            error = HDLocalizedFormat(@"%@ An unfinished copy remains in %@.", error ?: HDLocalized(@"Copying failed."), stage.lastPathComponent);
+        }
+    }
+    if (!ok && errorText) *errorText = error ?: HDLocalized(@"Copying failed.");
+    return ok;
+}
+
+// Container-manager enumeration is a second, permission-independent way to
+// map a container path to its identifier. The enumeration pattern is the one
+// used by terminal_worse (GPL-3.0); no part-domain traversal is involved. The UUID xattr and the root-only
+// metadata plist are the fast paths; this query is the fallback for devices
+// or containers where either is unavailable. Paths and identifiers stay in a
+// short-lived cache because labels are requested for every row; it is
+// rebuilt after an explicit refresh and its entries are identity-bound like
+// the LaunchServices API labels.
+static NSString *hd_container_identifier_lookup(NSString *key, HDLabelIdentity state, NSArray<NSNumber *> *current)
+{
+    static NSObject *lock;
+    static NSDictionary<NSString *, NSString *> *cached;
+    static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *identities;
+    static NSTimeInterval cachedAt;
+    static NSUInteger cachedGeneration;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    @synchronized (lock) {
+        NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+        NSUInteger generation = atomic_load(&gHDLabelGeneration);
+        if (!cached || now - cachedAt >= 60 || generation != cachedGeneration) {
+        identities = [NSMutableDictionary new];
+
+        NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary new];
+        void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+        if (mgr) {
+            cq_create_fn create = (cq_create_fn)dlsym(mgr, "container_query_create");
+            cq_set_u64_fn setClass = (cq_set_u64_fn)dlsym(mgr, "container_query_set_class");
+            cq_iterate_fn iterate = (cq_iterate_fn)dlsym(mgr, "container_query_iterate_results_sync");
+            cq_free_fn freeQuery = (cq_free_fn)dlsym(mgr, "container_query_free");
+            co_get_path_fn getPath = (co_get_path_fn)dlsym(mgr, "container_object_get_path");
+            co_get_id_fn getIdentifier = (co_get_id_fn)dlsym(mgr, "container_object_get_identifier");
+            if (!getIdentifier) getIdentifier = (co_get_id_fn)dlsym(mgr, "container_result_get_identifier");
+            if (create && setClass && iterate && freeQuery && getPath) {
+                const uint64_t classes[] = { 0, 2, 5, 7, 8, 10, 11, 13 };
+                for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+                    void *query = create();
+                    if (!query) continue;
+                    setClass(query, classes[i]);
+                    iterate(query, ^bool(void *object) {
+                        if (!object) return true;
+                        const char *path = getPath(object);
+                        const char *ident = getIdentifier ? getIdentifier(object) : NULL;
+                        if (!path || !path[0] || !ident || !ident[0]) return true;
+                        NSString *p = [NSString stringWithUTF8String:path];
+                        NSString *v = [NSString stringWithUTF8String:ident];
+                        if (!p.length || !v.length) return true;
+                        NSString *pathKey = HDCanonicalVarPath(p);
+                        if (pathKey.length && !map[pathKey]) {
+                            map[pathKey] = v;
+                            NSArray<NSNumber *> *identity = nil;
+                            if (hd_label_identity(pathKey, &identity) == HDLabelIdentityKnown) identities[pathKey] = identity;
+                        }
+                        return true;
+                    });
+                    freeQuery(query);
+                }
+            }
+            dlclose(mgr);
+        }
+        cached = map;
+        cachedAt = now;
+        cachedGeneration = generation;
+        }
+        NSString *value = cached[key];
+        if (!value.length) return nil;
+        if (!hd_label_identity_matches(identities, key, state, current)) {
+            hd_log(@"label: container manager id for %@ belongs to an earlier folder; not used", key.lastPathComponent);
+            return nil;
+        }
+        return value;
+    }
+}
+
+static NSString *(*gContainerLabelResolver)(NSString *path);
+static NSString *(*gGroupLabelResolver)(NSString *path);
+
+void hd_set_group_label_resolver(NSString *(*resolver)(NSString *path))
+{
+    gGroupLabelResolver = resolver;
+}
+
+void hd_set_container_label_resolver(NSString *(*resolver)(NSString *path))
+{
+    gContainerLabelResolver = resolver;
+}
+
+NSString *hd_container_label(NSString *dir)
+{
+    char buf[512];
+    ssize_t len = getxattr(dir.fileSystemRepresentation, "com.apple.containermanager.identifier", buf, sizeof(buf) - 1, 0, 0);
+    if (len > 0) {
+        buf[len] = 0;
+        return [NSString stringWithUTF8String:buf];
+    }
+    // Reading the attribute can need a token on the container: ask, try again.
+    if (hd_grant(dir)) {
+        len = getxattr(dir.fileSystemRepresentation, "com.apple.containermanager.identifier", buf, sizeof(buf) - 1, 0, 0);
+        if (len > 0) {
+            buf[len] = 0;
+            return [NSString stringWithUTF8String:buf];
+        }
+        // iOS 27.2+: the identity attribute ("identifier: <id>" among others).
+        char identity[2048];
+        ssize_t n = getxattr(dir.fileSystemRepresentation, "com.apple.containermanager.identity", identity, sizeof(identity), 0, 0);
+        NSString *fromIdentity = n > 0 ? HDIdentityAttributeIdentifier([NSData dataWithBytes:identity length:(NSUInteger)n]) : nil;
+        if (fromIdentity.length) return fromIdentity;
+    }
+    // Prefer the container-manager query over the metadata plist: it needs no
+    // file permission and can also label containers whose plist is root-only.
+    NSArray<NSNumber *> *identity = nil;
+    HDLabelIdentity state = hd_label_identity(dir, &identity);
+    NSString *fromAPI = nil;
+    @synchronized (hd_api_labels_lock()) {
+        NSString *key = hd_norm(dir);
+        fromAPI = gLSAPILabels[key];
+        if (fromAPI.length && gLSAPIIdentities && !hd_label_identity_matches(gLSAPIIdentities, key, state, identity)) {
+            hd_log(@"label: LaunchServices API id for %@ belongs to an earlier folder; not used", key.lastPathComponent);
+            fromAPI = nil;
+        }
+    }
+    NSString *queried = hd_container_identifier_lookup(HDCanonicalVarPath(dir), state, identity);
+    // Two caches that disagree about the same folder: trust neither.
+    if (fromAPI.length && queried.length && ![fromAPI isEqualToString:queried]) {
+        hd_log(@"label: cached ids for %@ disagree (%@, %@); asking LaunchServices", dir.lastPathComponent, fromAPI, queried);
+    } else {
+        if (fromAPI.length) return fromAPI;
+        if (queried.length) return queried;
+    }
+    // The LaunchServices database maps app and extension data containers to
+    // bundle ids (set by the app; this file doesn't depend on that module).
+    NSString *resolved = gContainerLabelResolver ? gContainerLabelResolver(HDCanonicalVarPath(dir)) : nil;
+    if (resolved.length) return resolved;
+    // The metadata plist is usually root-only (mode 600); only try it when the
+    // owner and mode let this app read it, so the Log isn't flooded.
+    NSString *fromPlist = nil;
+    NSString *meta = [dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+    if (!hd_permission_hint(meta, NO)) {
+        NSData *data = hd_read(meta, 256 * 1024, NULL);
+        NSDictionary *plist = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil] : nil;
+        id ident = [plist isKindOfClass:NSDictionary.class] ? plist[@"MCMMetadataIdentifier"] : nil;
+        if ([ident isKindOfClass:NSString.class] && [ident length]) fromPlist = ident;
+    }
+    // App Groups whose plist is root-only (issue #59): the group id the apps'
+    // records in the LaunchServices database give this folder. The plist
+    // wins when both exist; a disagreement is logged once.
+    NSString *fromGroups = gGroupLabelResolver ? gGroupLabelResolver(HDCanonicalVarPath(dir)) : nil;
+    if (fromPlist) {
+        if (fromGroups.length && ![fromGroups isEqualToString:fromPlist]) {
+            static NSMutableSet<NSString *> *reported;
+            BOOL first = NO;
+            @synchronized (hd_label_report_lock()) {
+                if (!reported) reported = [NSMutableSet new];
+                first = ![reported containsObject:dir];
+                [reported addObject:dir];
+            }
+            if (first) hd_log(@"label: app records give %@ for %@, its metadata says %@; using the metadata",
+                              fromGroups, dir.lastPathComponent, fromPlist);
+        }
+        return fromPlist;
+    }
+    return fromGroups.length ? fromGroups : nil;
+}
+

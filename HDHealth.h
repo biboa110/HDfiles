@@ -1,0 +1,53 @@
+//
+//  HDHealth.h
+//  HD Files
+//
+//  Startup check of everything HD Files depends on: the bookmark service the
+//  engine talks to, finding other apps' folders, a token that really opens
+//  them, and the app database (names, container labels). A new iOS release can
+//  break any of these; without this check that shows up as empty or wrong
+//  lists. Failures stop the app at a screen that says what failed; problems
+//  that leave it partly usable are warnings.
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, HDHealthState) {
+    HDHealthOK = 0,
+    HDHealthSkipped,     // not checked (an earlier step failed, or the user declined a scan)
+    HDHealthWarning,     // works partly
+    HDHealthFailed,      // HD Files can't do its job
+};
+
+@interface HDHealthCheck : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *key;          // English name, for the Log
+@property (nonatomic, copy) NSString *detail;
+@property (nonatomic) HDHealthState state;
+@end
+
+// Runs every check (blocking; call off the main thread). `stage` gets a short
+// description of the step in progress (any thread).
+NSArray<HDHealthCheck *> *hd_health_run(void (^_Nullable stage)(NSString *text));
+
+// Whether app bundle folders (/var/containers/Bundle/Application/...) open
+// on this device, as found by the last hd_health_run. NO until it ran.
+BOOL hd_app_bundles_reachable(void);
+
+// Whether this build is one where the bookmark resolver was fixed. No such
+// build is known yet; the hook exists so one can be listed.
+BOOL hd_technique_patched(void);
+
+// The worst state among the checks.
+HDHealthState hd_health_worst(NSArray<HDHealthCheck *> *checks);
+
+// Pure decision for the sandbox sample, for tests: given how many sampled
+// folders opened, the state of the "Sandbox access" check.
+HDHealthState hd_health_access_state(NSUInteger opened, NSUInteger sampled);
+// Same for the app database: labeled = sampled folders that got a valid
+// bundle id; namesLoaded / knownName as read.
+HDHealthState hd_health_names_state(BOOL namesLoaded, BOOL knownName, NSUInteger labeled, NSUInteger sampled);
+
+NS_ASSUME_NONNULL_END

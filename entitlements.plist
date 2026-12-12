@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- No App Group: the hotd0g engine asks siriactionsd for a bookmark token,
+     so the signer only has to keep the app's own sandbox. -->
+<dict/>
+</plist>
