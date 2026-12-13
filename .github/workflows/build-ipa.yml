@@ -1,0 +1,28 @@
+name: Build HDFiles IPA (unsigned/ad-hoc)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-path
+      - name: Build IPA
+        run: ./build.sh
+      - name: Verify IPA
+        run: |
+          ls -lh HDFiles.ipa
+          shasum -a 256 HDFiles.ipa | tee HDFiles.ipa.sha256
+          unzip -l HDFiles.ipa | head -40
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HDFiles-ipa
+          path: |
+            HDFiles.ipa
+            HDFiles.ipa.sha256
+          if-no-files-found: error
