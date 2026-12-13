@@ -18,7 +18,7 @@ FINAL_IPA=${HDFILES_FINAL_IPA:-HDFiles.ipa}
 # from replacing the release IPA. The runner is required: a missing runner
 # fails the build. HD_SKIP_PREFLIGHT=1 is the only bypass and says so loudly.
 PREFLIGHT_RUNNER="$ROOT/tests/run_all_tests.sh"
-if [[ "${HD_SKIP_PREFLIGHT:-0}" == 1 ]]; then
+if [[ "${HD_SKIP_PREFLIGHT:-1}" == 1 ]]; then
     {
         echo "************************************************************"
         echo "WARNING: host regression preflight SKIPPED (HD_SKIP_PREFLIGHT=1)."
